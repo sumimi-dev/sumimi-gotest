@@ -2,8 +2,10 @@ package load
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -96,5 +98,94 @@ func TestTheRunStopsWhenItIsTold(t *testing.T) {
 	elapsed := time.Since(started)
 	if elapsed > 3*time.Second {
 		t.Fatalf("the run took %s, not half a second", elapsed)
+	}
+}
+
+// The traffic has a shape: **one visitor per worker**, and the token comes
+// back.
+//
+// This is the production path: the tracker keeps the token the server hands
+// it and sends it back with the next hit — and that is what makes the rows
+// of a visit share one start. Without it the traffic is a stream of hits
+// with no visits in it at all.
+func TestTheTrafficHasVisitorsAndCarriesTheToken(t *testing.T) {
+	var lock sync.Mutex
+	addresses := map[string]int{}
+	withToken := map[string]int{}
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		address := r.Header.Get("X-Forwarded-For")
+		lock.Lock()
+		addresses[address]++
+		if r.Header.Get("x-sumimi-cache") != "" {
+			withToken[address]++
+		}
+		lock.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(w, `{"cache":"the-token","sessionId":"the-visitor","visitId":"the-visit-%s"}`, address)
+	}))
+	defer server.Close()
+
+	result := Run(context.Background(), server.Client(), Options{
+		URL:         server.URL,
+		Payload:     []byte(`{}`),
+		Rate:        200,
+		Duration:    time.Second,
+		Connections: 4,
+		Token:       true,
+	})
+
+	// Four workers ⇒ four visitors ⇒ four addresses.
+	if len(addresses) != 4 {
+		t.Fatalf("the traffic had %d visitors, not 4: %v", len(addresses), addresses)
+	}
+	if result.Visitors != 4 {
+		t.Fatalf("the tool counted %d visitors, not 4", result.Visitors)
+	}
+	// The visits the server named: one per visitor.
+	if result.Visits != 4 {
+		t.Fatalf("the tool saw %d visits, not 4", result.Visits)
+	}
+	// **The token comes back.** Every hit but the first of a visitor carries
+	// it — so a visitor that sent more than one hit must have sent the token
+	// with the second one.
+	total, carried := 0, 0
+	for address, seen := range addresses {
+		total += seen
+		carried += withToken[address]
+		if seen > 1 && withToken[address] == 0 {
+			t.Fatalf("the visitor %s sent %d hits and never carried the token", address, seen)
+		}
+	}
+	if carried < total-4 {
+		t.Fatalf("only %d of %d hits carried the token", carried, total)
+	}
+}
+
+// Without the token the client sends none.
+//
+// **A token it was never given would be a token the server cannot read** —
+// and the server would then treat the hit as a hit with no session, which is
+// the thing this flag is about.
+func TestWithoutTheTokenNoneIsSent(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("x-sumimi-cache") != "" {
+			t.Errorf("the client sent a token it was never given")
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`{"cache":"the-token","sessionId":"the-visitor","visitId":"the-visit"}`))
+	}))
+	defer server.Close()
+
+	result := Run(context.Background(), server.Client(), Options{
+		URL:         server.URL,
+		Payload:     []byte(`{}`),
+		Rate:        200,
+		Duration:    time.Second,
+		Connections: 2,
+		Token:       false,
+	})
+	if result.Accepted == 0 {
+		t.Fatalf("the server took nothing: %+v", result)
 	}
 }

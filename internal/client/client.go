@@ -164,18 +164,136 @@ func (c *Client) Websites(ctx context.Context) ([]Website, error) {
 // The **first** call for a range is the slow one: the report cache is cold
 // until the answer is written to it. So the caller wants the duration of the
 // first call, not of a later one — and every range is asked for once.
-func (c *Client) Stats(ctx context.Context, website string, startAt, endAt int64) (time.Duration, error) {
+//
+// **The answer is read, not thrown away**: the numbers in it are the
+// server's own account of the traffic, and the tool checks them against the
+// traffic it sent.
+func (c *Client) Stats(ctx context.Context, website string, startAt, endAt int64) (time.Duration, *Metrics, error) {
 	path := fmt.Sprintf("/api/websites/%s/stats?startAt=%d&endAt=%d", website, startAt, endAt)
 	started := time.Now()
 	answer, status, err := c.do(ctx, http.MethodGet, path, nil, c.token)
 	elapsed := time.Since(started)
 	if err != nil {
-		return elapsed, err
+		return elapsed, nil, err
 	}
 	if status != http.StatusOK {
-		return elapsed, fmt.Errorf("the report was refused: %d %s", status, answer)
+		return elapsed, nil, fmt.Errorf("the report was refused: %d %s", status, answer)
 	}
-	return elapsed, nil
+	var metrics Metrics
+	if err := json.Unmarshal(answer, &metrics); err != nil {
+		return elapsed, nil, fmt.Errorf("the report is not JSON: %w", err)
+	}
+	return elapsed, &metrics, nil
+}
+
+// A metric of the summary: the number, and the change against the period
+// before it.
+type Metric struct {
+	Value  int64   `json:"value"`
+	Change float64 `json:"change"`
+}
+
+// The summary's metrics.
+//
+// **The names are the server's**: `pageviews` is the number of events,
+// `visitors` the number of visitors, and `views` the number of visits (the
+// stretches of a visitor's activity).
+type Metrics struct {
+	Pageviews Metric `json:"pageviews"`
+	Visitors  Metric `json:"visitors"`
+	Views     Metric `json:"views"`
+	Bounces   Metric `json:"bounces"`
+}
+
+// WaitForDrain: until the server has written everything it was given.
+//
+// **The write path is a queue.** The server takes a hit and hands it to its
+// writer, and the writer puts it on the disk — so the moment the traffic
+// stops, the events are still on their way. A report asked for at that
+// moment counts what has been written, and the tool's own count would not
+// match it — for no reason but the queue.
+//
+// So: the queue is watched until it is empty.
+func (c *Client) WaitForDrain(ctx context.Context, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	for {
+		heartbeat, err := c.Heartbeat(ctx)
+		if err != nil {
+			return err
+		}
+		if heartbeat.Queued == 0 {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("the server still had %d events in its queue", heartbeat.Queued)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+}
+
+// The agreement between the server's numbers and the tool's.
+//
+// **This is what the second implementation is for.** The tool counts the
+// requests it sent and the visits the server named; the server counts the
+// events it wrote. The two have to say the same thing — and when they do
+// not, one of them is wrong, and every number the tool reports is worth
+// nothing until somebody finds out which.
+type Agreement struct {
+	// The page views the server counted.
+	Pageviews int64 `json:"pageviews"`
+	// The visitors the server counted.
+	Visitors int64 `json:"visitors"`
+	// The visits the server counted.
+	Views int64 `json:"views"`
+	// The requests the tool sent and the server took.
+	Sent int64 `json:"sent"`
+	// The visitors the tool used.
+	SentVisitors int64 `json:"sentVisitors"`
+	// The visits the server named, as the tool saw them.
+	SentVisits int64 `json:"sentVisits"`
+	// Whether the two agree.
+	OK bool `json:"ok"`
+	// What does not add up, if anything does not.
+	Problem string `json:"problem,omitempty"`
+}
+
+// Agree: the server's numbers against the tool's.
+//
+// **Every number has to match.** The page views are the requests the server
+// took, the visitors are the ones the tool used, and the visits are the ones
+// the server named — and the last one is the sharpest: the server counted
+// the visits in the rows it wrote, and the tool counted the ids the server
+// handed back while it was writing them.
+func Agree(sent, visitors, visits int64, metrics *Metrics) Agreement {
+	agreement := Agreement{
+		Pageviews:    metrics.Pageviews.Value,
+		Visitors:     metrics.Visitors.Value,
+		Views:        metrics.Views.Value,
+		Sent:         sent,
+		SentVisitors: visitors,
+		SentVisits:   visits,
+	}
+	switch {
+	case metrics.Pageviews.Value != sent:
+		agreement.Problem = fmt.Sprintf(
+			"the server counted %d page views, the tool sent %d requests",
+			metrics.Pageviews.Value, sent)
+	case metrics.Visitors.Value != visitors:
+		agreement.Problem = fmt.Sprintf(
+			"the server counted %d visitors, the tool used %d",
+			metrics.Visitors.Value, visitors)
+	case metrics.Views.Value != visits:
+		agreement.Problem = fmt.Sprintf(
+			"the server counted %d visits, the tool saw %d",
+			metrics.Views.Value, visits)
+	default:
+		agreement.OK = true
+	}
+	return agreement
 }
 
 // PurgeCache: `DELETE /api/cache` — empty the report cache.

@@ -11,7 +11,7 @@ The measuring instrument for [Sumimi](https://github.com/sumimi-dev/sumimi) — 
   not which machine measured. A number without its machine is not a
   measurement.
 
-## The three commands
+## The four commands
 
 ```bash
 # What does the server say about itself?
@@ -23,10 +23,38 @@ sumimi-gotest load --host 127.0.0.1 --port 3000 --rate 20000 --seconds 20
 # The matrix: a rate curve, written as a report.
 sumimi-gotest sweep --host 127.0.0.1 --port 3000 \
     --rates 5000,10000,20000,40000 --seconds 20 --out report.md
+
+# The trade between the engines, on the same history.
+sumimi-gotest axes --binary ./sumimi --backends duckdb,sqlite --days 1095
 ```
 
 The password comes from `SUMIMI_ADMIN_PASSWORD` when `--password` is not
 given.
+
+## The traffic has a shape
+
+**Every worker is one browser**: one address, one visitor, one visit. The
+client keeps the token the server hands it and sends it back with the next
+hit — which is what the real tracker does, and what makes the rows of a visit
+share one start. Without the token (`--token=false`) every hit starts a visit
+of its own, and the traffic has no shape at all.
+
+## The check
+
+The tool counts the requests it sent; the server counts the events it wrote.
+**The two have to say the same thing** — the page views are the requests the
+server took, the visitors are the ones the tool used, and the visits are the
+ids the server handed back while it was writing.
+
+This is what the second implementation is for. When the two do not agree, the
+report says so, and the measurement is not a measurement until somebody finds
+out which of the two is wrong.
+
+```markdown
+| the rate offered | page views: the server / the tool | visitors | visits | the check |
+| ---: | ---: | ---: | ---: | --- |
+| 2 000 | 6 000 / 6 000 | 16 / 16 | 16 / 16 | they agree |
+```
 
 ## Why Go, and not Rust
 

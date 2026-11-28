@@ -60,6 +60,12 @@ type Options struct {
 	Days int
 	// Roughly how many visitors a day the seeded history has.
 	Visitors int
+	// The seed of the generator.
+	//
+	// **The history has to be the same on every machine** ⇒ ⇒ so the seed is
+	// passed to the generator, and the tool does not hope the default is the
+	// same everywhere.
+	Seed uint64
 	// The ranges to measure, as fractions of the history: 0.17 is about six
 	// months of a three-year history, 1 is all of it.
 	Fractions []float64
@@ -327,7 +333,7 @@ func measure(ctx context.Context, options Options, backend string) (report.AxisB
 		}
 		end := time.Now()
 		start := end.AddDate(0, 0, -days)
-		elapsed, err := api.Stats(ctx, website, start.UnixMilli(), end.UnixMilli())
+		elapsed, _, err := api.Stats(ctx, website, start.UnixMilli(), end.UnixMilli())
 		if err != nil {
 			return measured, directory, err
 		}
@@ -444,7 +450,7 @@ func measureLimits(ctx context.Context, options Options, directory string) ([]re
 
 		end := time.Now()
 		start := end.AddDate(0, 0, -options.Days)
-		elapsed, err := api.Stats(ctx, website, start.UnixMilli(), end.UnixMilli())
+		elapsed, _, err := api.Stats(ctx, website, start.UnixMilli(), end.UnixMilli())
 		close(stop)
 		watcher.Wait()
 		if err != nil {
@@ -567,6 +573,10 @@ func limitCharts(limits []report.AxisLimit) []report.Chart {
 //
 // The binary that serves also seeds — `sumimi seed` — so the history is the
 // same shape on every machine, and the tool needs nothing else.
+//
+// **The seed is passed, not assumed.** The generator's seed is fixed, so the
+// history is the history — but the tool says which one it used, instead of
+// hoping the default is the same on every machine.
 func seed(ctx context.Context, options Options, backend string) (string, error) {
 	directory, err := os.MkdirTemp("", "sumimi-gotest-axes-")
 	if err != nil {
@@ -578,6 +588,7 @@ func seed(ctx context.Context, options Options, backend string) (string, error) 
 		"--days", strconv.Itoa(options.Days),
 		"--visitors", strconv.Itoa(options.Visitors),
 		"--backend", backend,
+		"--seed", strconv.FormatUint(options.Seed, 10),
 	}
 	command := exec.CommandContext(ctx, options.Binary, arguments...)
 	command.Env = append(os.Environ(),
@@ -608,8 +619,14 @@ func seed(ctx context.Context, options Options, backend string) (string, error) 
 
 // dataBytes: how much the history costs on disk.
 //
-// The database file and the write-ahead log beside it: the first is the
-// history, the second is what the server has not written into it yet.
+// **The facts live in a file per site** (since v12) ⇒ ⇒ so the main file is
+// only the registrations and the site's files are the history ⇒ ⇒ and a
+// count that stops at the main file counts almost nothing.
+//
+// The main file and the write-ahead log beside it are counted too: the first
+// is what the instance is, the second is what the server has not written
+// into it yet. The spill is temporary and the seed's log is the tool's, so
+// neither is counted.
 func dataBytes(directory string) uint64 {
 	var total uint64
 	entries, err := os.ReadDir(directory)
@@ -617,10 +634,14 @@ func dataBytes(directory string) uint64 {
 		return 0
 	}
 	for _, entry := range entries {
+		name := entry.Name()
 		if entry.IsDir() {
+			// The site's files: `<the database>.sites/`.
+			if strings.HasSuffix(name, ".sites") {
+				total += treeBytes(filepath.Join(directory, name))
+			}
 			continue
 		}
-		name := entry.Name()
 		if name != "data.duckdb" && name != "data.duckdb.wal" &&
 			name != "data.sqlite" && name != "data.sqlite-wal" {
 			continue

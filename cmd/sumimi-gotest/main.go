@@ -1,10 +1,11 @@
 // Command sumimi-gotest measures a Sumimi server.
 //
-// Three commands:
+// Four commands:
 //
 //	load   — send traffic at a rate and count what came back
 //	probe — what the server says about itself
 //	sweep  — the matrix: a rate curve, written as a report
+//	axes   — the trade between the engines, on the same history
 //
 // The tool is written in Go and uses nothing but the standard library, so it
 // is one static file that runs anywhere — on the machine being measured, or
@@ -101,6 +102,7 @@ func loadCommand(arguments []string) {
 	seconds := flags.Int("seconds", 20, "how long to run")
 	connections := flags.Int("connections", 64, "how many connections to spread it over")
 	payloadBytes := flags.Int("payload-bytes", 0, "the size of every payload, in bytes")
+	token := flags.Bool("token", true, "whether the client sends the session token back")
 	out := flags.String("out", "", "write the JSON result to this file")
 	_ = flags.Parse(arguments)
 
@@ -117,13 +119,16 @@ func loadCommand(arguments []string) {
 	body := client.Payload(website, *payloadBytes)
 	before, _ := api.Heartbeat(ctx)
 
+	started := time.Now()
 	result := load.Run(ctx, sweep.HTTPClient(), load.Options{
 		URL:         server.baseURL() + "/api/send",
 		Payload:     body,
 		Rate:        *rate,
 		Duration:    time.Duration(*seconds) * time.Second,
 		Connections: *connections,
+		Token:       *token,
 	})
+	ended := time.Now()
 
 	after, err := api.Heartbeat(ctx)
 	if err != nil {
@@ -133,6 +138,7 @@ func loadCommand(arguments []string) {
 	fmt.Printf("the rate:      %s/s offered, %s/s achieved\n", group(int64(*rate)), group(int64(result.Achieved+0.5)))
 	fmt.Printf("the requests:  %s sent, %s taken, %s refused, %s other\n",
 		group(result.Offered), group(result.Accepted), group(result.Refused), group(result.Other))
+	fmt.Printf("the traffic:   %s visitors, %s visits\n", group(result.Visitors), group(result.Visits))
 	fmt.Printf("the server:    admits %s/s, refused %s by its own counters\n",
 		group(int64(after.AdmitRPS)), group(int64(after.RefusedRate+after.RefusedInflight+after.RefusedBody)))
 	if after.PeakRSSBytes > 0 {
@@ -142,6 +148,26 @@ func loadCommand(arguments []string) {
 		fmt.Printf("the errors:    %s\n", strings.Join(result.Errors, "; "))
 	}
 
+	// **The check**: the server's own account of the traffic against the
+	// tool's. The queue has to be empty first — the events are still on
+	// their way to the disk when the traffic stops.
+	agreement := client.Agreement{}
+	if err := api.WaitForDrain(ctx, 5*time.Minute); err != nil {
+		fail("the server did not write everything it was given: %v", err)
+	}
+	_, metrics, err := api.Stats(ctx, website,
+		started.Add(-time.Minute).UnixMilli(), ended.Add(time.Minute).UnixMilli())
+	if err != nil {
+		fail("could not read the report: %v", err)
+	}
+	agreement = client.Agree(result.Accepted, result.Visitors, result.Visits, metrics)
+	if agreement.OK {
+		fmt.Printf("the check:      the server and the tool agree — %s page views, %s visitors, %s visits\n",
+			group(agreement.Pageviews), group(agreement.Visitors), group(agreement.Views))
+	} else {
+		fmt.Printf("the check:      THEY DO NOT AGREE — %s\n", agreement.Problem)
+	}
+
 	answer := map[string]any{
 		"when":           time.Now().UTC().Format(time.RFC3339),
 		"offeredRate":    *rate,
@@ -149,10 +175,14 @@ func loadCommand(arguments []string) {
 		"seconds":        result.Seconds,
 		"connections":    *connections,
 		"payloadBytes":   len(body),
+		"token":          *token,
 		"sent":           result.Offered,
 		"accepted":       result.Accepted,
 		"refused":        result.Refused,
 		"other":          result.Other,
+		"visitors":       result.Visitors,
+		"visits":         result.Visits,
+		"agreement":      agreement,
 		"errors":         result.Errors,
 		"serverVersion":  after.Version,
 		"serverAdmitRps": after.AdmitRPS,
@@ -275,6 +305,7 @@ func axesCommand(arguments []string) {
 	backends := flags.String("backends", "duckdb,sqlite", "the engines to measure")
 	days := flags.Int("days", 1095, "how many days of history to seed")
 	visitors := flags.Int("visitors", 1000, "roughly how many visitors a day the history has")
+	seedValue := flags.Uint64("seed", 11935966404845305857, "the seed of the generator")
 	ranges := flags.String("ranges", "0.17,0.5,1", "the ranges to measure, as fractions of the history")
 	limits := flags.String("limits", "", "the engine limits to measure, e.g. 512MB,256MB,128MB,64MB (empty: not this time)")
 	memoryLimit := flags.String("memory-limit", "", "the engine's memory limit for the servers this starts")
@@ -298,6 +329,7 @@ func axesCommand(arguments []string) {
 		Backends:    splitList(*backends),
 		Days:        *days,
 		Visitors:    *visitors,
+		Seed:        *seedValue,
 		Fractions:   fractions,
 		Limits:      splitList(*limits),
 		MemoryLimit: *memoryLimit,

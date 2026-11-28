@@ -131,13 +131,19 @@ func measure(ctx context.Context, options Options, rate int) (report.Point, erro
 	}
 
 	body := client.Payload(website, options.PayloadBytes)
+	from := time.Now()
 	result := load.Run(ctx, HTTPClient(), load.Options{
 		URL:         baseURL + "/api/send",
 		Payload:     body,
 		Rate:        rate,
 		Duration:    time.Duration(options.Seconds) * time.Second,
 		Connections: options.Connections,
+		// **The production path**: the client keeps the token the server
+		// hands it and sends it back, so the rows of a visit share one
+		// start — the way they do on a real site.
+		Token: true,
 	})
+	to := time.Now()
 
 	after, err := api.Heartbeat(ctx)
 	if err != nil {
@@ -153,7 +159,24 @@ func measure(ctx context.Context, options Options, rate int) (report.Point, erro
 		Seconds:      result.Seconds,
 		Achieved:     result.Achieved,
 		PayloadBytes: len(body),
+		Visitors:     result.Visitors,
+		Visits:       result.Visits,
 	}
+
+	// **The check**: the server's own account of the traffic against the
+	// tool's. The queue has to be empty first — the events are still on
+	// their way to the disk when the traffic stops.
+	if err := api.WaitForDrain(ctx, 5*time.Minute); err != nil {
+		return report.Point{}, err
+	}
+	_, metrics, err := api.Stats(ctx, website,
+		from.Add(-time.Minute).UnixMilli(), to.Add(time.Minute).UnixMilli())
+	if err != nil {
+		return report.Point{}, err
+	}
+	agreement := client.Agree(result.Accepted, result.Visitors, result.Visits, metrics)
+	point.Agreement = &agreement
+
 	// The peak: **the server's own account** first.
 	//
 	// On Linux the server reads `/proc/self/status` (`VmHWM`) — the exact

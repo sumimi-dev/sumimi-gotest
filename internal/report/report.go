@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/sumimi-dev/sumimi-gotest/internal/client"
 	"github.com/sumimi-dev/sumimi-gotest/internal/machine"
 )
 
@@ -52,6 +53,16 @@ type Point struct {
 	FlushMaxMS uint64 `json:"flushMaxMs,omitempty"`
 	// The size of every payload.
 	PayloadBytes int `json:"payloadBytes,omitempty"`
+	// How many visitors the traffic had.
+	Visitors int64 `json:"visitors,omitempty"`
+	// How many visits the server named.
+	Visits int64 `json:"visits,omitempty"`
+	// The check: the server's numbers against the tool's.
+	//
+	// **A measurement without it is a measurement of nothing.** The tool
+	// counts what it sent, the server counts what it wrote, and the two have
+	// to say the same thing.
+	Agreement *client.Agreement `json:"agreement,omitempty"`
 }
 
 // The report.
@@ -125,6 +136,36 @@ func (r Report) Markdown() string {
 			group(int64(point.Queued)),
 			size(uint64(point.EngineBytes)),
 			fmt.Sprintf("%d ms", point.FlushMaxMS),
+		)
+	}
+
+	// The check: the server's numbers against the tool's.
+	//
+	// **This is the row that says the measurement is a measurement.** The
+	// tool counts what it sent, the server counts what it wrote, and the two
+	// have to say the same thing.
+	out.WriteString("\n| the rate offered | page views: the server / the tool | visitors | visits | the check |\n")
+	out.WriteString("| ---: | ---: | ---: | ---: | --- |\n")
+	for _, point := range r.Points {
+		if point.Agreement == nil {
+			continue
+		}
+		agreement := point.Agreement
+		verdict := "they agree"
+		if !agreement.OK {
+			verdict = agreement.Problem
+		}
+		fmt.Fprintf(
+			&out,
+			"| %s | %s / %s | %s / %s | %s / %s | %s |\n",
+			group(point.Rate),
+			group(agreement.Pageviews),
+			group(agreement.Sent),
+			group(agreement.Visitors),
+			group(agreement.SentVisitors),
+			group(agreement.Views),
+			group(agreement.SentVisits),
+			verdict,
 		)
 	}
 
