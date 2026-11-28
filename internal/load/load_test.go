@@ -23,7 +23,7 @@ func TestTheOfferedRateIsTheRate(t *testing.T) {
 
 	result := Run(context.Background(), server.Client(), Options{
 		URL:         server.URL,
-		Payload:     []byte(`{"website":"x","payload":{"url":"/load"}}`),
+		Payloads:    [][]byte{[]byte(`{"website":"x","payload":{"url":"/load"}}`)},
 		Rate:        1000,
 		Duration:    2 * time.Second,
 		Connections: 8,
@@ -61,7 +61,7 @@ func TestARefusalIsCountedAsARefusal(t *testing.T) {
 
 	result := Run(context.Background(), server.Client(), Options{
 		URL:         server.URL,
-		Payload:     []byte(`{}`),
+		Payloads:    [][]byte{[]byte(`{}`)},
 		Rate:        500,
 		Duration:    time.Second,
 		Connections: 4,
@@ -90,7 +90,7 @@ func TestTheRunStopsWhenItIsTold(t *testing.T) {
 	started := time.Now()
 	Run(context.Background(), server.Client(), Options{
 		URL:         server.URL,
-		Payload:     []byte(`{}`),
+		Payloads:    [][]byte{[]byte(`{}`)},
 		Rate:        100,
 		Duration:    500 * time.Millisecond,
 		Connections: 2,
@@ -128,7 +128,7 @@ func TestTheTrafficHasVisitorsAndCarriesTheToken(t *testing.T) {
 
 	result := Run(context.Background(), server.Client(), Options{
 		URL:         server.URL,
-		Payload:     []byte(`{}`),
+		Payloads:    [][]byte{[]byte(`{}`)},
 		Rate:        200,
 		Duration:    time.Second,
 		Connections: 4,
@@ -179,7 +179,7 @@ func TestWithoutTheTokenNoneIsSent(t *testing.T) {
 
 	result := Run(context.Background(), server.Client(), Options{
 		URL:         server.URL,
-		Payload:     []byte(`{}`),
+		Payloads:    [][]byte{[]byte(`{}`)},
 		Rate:        200,
 		Duration:    time.Second,
 		Connections: 2,
@@ -187,5 +187,71 @@ func TestWithoutTheTokenNoneIsSent(t *testing.T) {
 	})
 	if result.Accepted == 0 {
 		t.Fatalf("the server took nothing: %+v", result)
+	}
+}
+
+// A site has more visitors than it has visitors at once.
+//
+// The pool is bigger than the connections, and the visitors take turns on
+// them — so the traffic has the shape of a site and not the shape of a
+// benchmark.
+func TestTheVisitorsTakeTurnsOnTheConnections(t *testing.T) {
+	var lock sync.Mutex
+	addresses := map[string]int{}
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		lock.Lock()
+		addresses[r.Header.Get("X-Forwarded-For")]++
+		lock.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`{"cache":"the-token","sessionId":"the-visitor","visitId":"the-visit"}`))
+	}))
+	defer server.Close()
+
+	result := Run(context.Background(), server.Client(), Options{
+		URL:         server.URL,
+		Payloads:    [][]byte{[]byte(`{}`)},
+		Rate:        200,
+		Duration:    time.Second,
+		Connections: 2,
+		Visitors:    8,
+		Token:       true,
+	})
+
+	if len(addresses) != 8 {
+		t.Fatalf("the traffic had %d visitors, not 8: %v", len(addresses), addresses)
+	}
+	if result.Visitors != 8 {
+		t.Fatalf("the tool counted %d visitors, not 8", result.Visitors)
+	}
+}
+
+// The traffic visits more than one page — **a site with one page is not a
+// site**.
+func TestTheTrafficVisitsMoreThanOnePage(t *testing.T) {
+	var lock sync.Mutex
+	bodies := map[string]int{}
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body := make([]byte, r.ContentLength)
+		r.Body.Read(body)
+		lock.Lock()
+		bodies[string(body)]++
+		lock.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`{"cache":"the-token","sessionId":"the-visitor","visitId":"the-visit"}`))
+	}))
+	defer server.Close()
+
+	Run(context.Background(), server.Client(), Options{
+		URL:      server.URL,
+		Payloads: [][]byte{[]byte(`{"a":1}`), []byte(`{"b":2}`)},
+		Rate:     200,
+		Duration: time.Second,
+		Connections: 1,
+	})
+
+	if len(bodies) != 2 {
+		t.Fatalf("the traffic sent %d different bodies, not 2: %v", len(bodies), bodies)
 	}
 }

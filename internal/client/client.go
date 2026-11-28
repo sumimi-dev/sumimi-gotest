@@ -251,6 +251,9 @@ type Agreement struct {
 	Views int64 `json:"views"`
 	// The requests the tool sent and the server took.
 	Sent int64 `json:"sent"`
+	// The requests whose answer never came — the ones that were in flight
+	// when the clock ran out. The server may have stored them.
+	InFlight int64 `json:"inFlight"`
 	// The visitors the tool used.
 	SentVisitors int64 `json:"sentVisitors"`
 	// The visits the server named, as the tool saw them.
@@ -268,17 +271,22 @@ type Agreement struct {
 // the server named — and the last one is the sharpest: the server counted
 // the visits in the rows it wrote, and the tool counted the ids the server
 // handed back while it was writing them.
-func Agree(sent, visitors, visits int64, metrics *Metrics) Agreement {
+func Agree(sent, inFlight, visitors, visits int64, metrics *Metrics) Agreement {
 	agreement := Agreement{
 		Pageviews:    metrics.Pageviews.Value,
 		Visitors:     metrics.Visitors.Value,
 		Views:        metrics.Views.Value,
 		Sent:         sent,
+		InFlight:     inFlight,
 		SentVisitors: visitors,
 		SentVisits:   visits,
 	}
 	switch {
-	case metrics.Pageviews.Value != sent:
+	// **The requests whose answer never came are the margin.** The server
+	// stored the hit and the client did not get to hear about it — the run
+	// ended with requests in flight. So the server's count may be a little
+	// above the tool's; it may never be below it.
+	case metrics.Pageviews.Value < sent || metrics.Pageviews.Value > sent+inFlight:
 		agreement.Problem = fmt.Sprintf(
 			"the server counted %d page views, the tool sent %d requests",
 			metrics.Pageviews.Value, sent)
@@ -417,21 +425,58 @@ type Machine struct {
 // A body that is 7 bytes bigger than it should be is a different
 // measurement.
 func Payload(website string, size int) []byte {
+	return Payloads(website, []string{"/load"}, size)[0]
+}
+
+// Pages: a list of page paths, **all the same length**.
+//
+// The traffic visits more than one page: a site with one page is not a site,
+// and the page is one of the columns the sort key makes cheaper (or not).
+func Pages(count int) []string {
+	if count < 1 {
+		count = 1
+	}
+	out := make([]string, 0, count)
+	for index := 0; index < count; index++ {
+		out = append(out, fmt.Sprintf("/p/%d", index))
+	}
+	return out
+}
+
+// Payloads: the bodies for a list of pages — **all the same size**.
+//
+// The traffic visits more than one page (a site with one page is not a
+// site), and the size has to be the same whichever page goes: the pages are
+// the same length, so the filler is the same length too.
+func Payloads(website string, pages []string, size int) [][]byte {
+	if len(pages) == 0 {
+		pages = []string{"/load"}
+	}
+	out := make([][]byte, 0, len(pages))
+	for _, page := range pages {
+		out = append(out, payload_for(website, page, size))
+	}
+	return out
+}
+
+// payload_for: the body for one page.
+func payload_for(website string, page string, size int) []byte {
 	const head = `{"website":"`
-	const middle = `","payload":{"url":"/load","title":"Load","referrer":"https://news.ycombinator.com/"}`
+	const middle = `","payload":{"url":"`
+	const tail = `","title":"Load","referrer":"https://news.ycombinator.com/"}`
 	const filler = `,"filler":"`
 
 	// The smallest body that still says everything.
-	small := head + website + middle + "}"
+	small := head + website + middle + page + tail + "}"
 	if size <= len(small) {
 		return []byte(small)
 	}
 
 	// The filler field's own name costs bytes, so there is a size below which
 	// the body cannot be made exactly.
-	exact := head + website + middle + filler + `"}`
+	exact := head + website + middle + page + tail + filler + `"}`
 	if size < len(exact) {
 		return []byte(small)
 	}
-	return []byte(head + website + middle + filler + strings.Repeat("x", size-len(exact)) + `"}`)
+	return []byte(head + website + middle + page + tail + filler + strings.Repeat("x", size-len(exact)) + `"}`)
 }

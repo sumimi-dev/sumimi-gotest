@@ -57,8 +57,12 @@ func addressOf(number int64) string {
 type Options struct {
 	// The URL every request goes to.
 	URL string
-	// The body of every request.
-	Payload []byte
+	// The bodies of the requests — one per page.
+	//
+	// **They are all the same size**: the write path's capacity is in bytes
+	// a second, so a body that is seven bytes bigger is a different
+	// measurement.
+	Payloads [][]byte
 	// The rate to offer, in requests a second. Zero means "as fast as it can".
 	Rate int
 	// How long to run.
@@ -78,6 +82,13 @@ type Options struct {
 	// rows of a visit end up sharing one start. Without it every hit starts
 	// a visit of its own, and the traffic has no shape.
 	Token bool
+	// How many visitors the traffic has. Zero means "one per connection".
+	//
+	// **A site has more visitors than it has concurrent visitors.** A
+	// connection is a browser: it is busy with one visitor at a time, and
+	// the visitors take turns on it. So the pool is bigger than the
+	// connections, and each connection walks its share of it.
+	Visitors int
 }
 
 // What happened.
@@ -135,18 +146,28 @@ func Run(ctx context.Context, httpClient *http.Client, options Options) Result {
 	// The tickets: the due time of every request, in order.
 	tickets := make(chan time.Time, options.Connections*8+1024)
 
+	// The visitors: **the pool the traffic is drawn from**.
+	visitors := options.Visitors
+	if visitors < 1 {
+		visitors = options.Connections
+	}
+	// The bodies: one is a site with one page, which is not a site.
+	payloads := options.Payloads
+	if len(payloads) == 0 {
+		payloads = [][]byte{[]byte(`{}`)}
+	}
+
 	var offered, accepted, refused, other atomic.Int64
-	// The workers that sent something: **a worker that sent nothing has no
-	// visitor** — the visitor is the traffic it made.
-	var used atomic.Int64
 	var failures []string
 	var failuresLock sync.Mutex
 
 	// The visits the server named, and the visitors the traffic had.
 	//
-	// **The visits are counted per worker** ⇒ ⇒ no lock on the hot path ⇒ ⇒
-	// and merged at the end.
+	// **They are counted per worker** ⇒ ⇒ no lock on the hot path ⇒ ⇒ and
+	// merged at the end. The pools do not overlap: every visitor belongs to
+	// exactly one worker.
 	visits := make([]map[string]struct{}, options.Connections)
+	seen := make([]map[string]struct{}, options.Connections)
 
 	var workers sync.WaitGroup
 	for worker := 0; worker < options.Connections; worker++ {
@@ -154,8 +175,19 @@ func Run(ctx context.Context, httpClient *http.Client, options Options) Result {
 		go func(worker int) {
 			defer workers.Done()
 			visits[worker] = map[string]struct{}{}
-			// This worker's visitor: **one address, one token, one visit.**
-			v := visitor{address: addressOf(int64(worker))}
+			seen[worker] = map[string]struct{}{}
+			// This worker's visitors: **a stride through the pool**, so every
+			// visitor belongs to exactly one worker ⇒ ⇒ and the token of a
+			// visitor needs no lock.
+			var mine []visitor
+			for number := int64(worker); number < int64(visitors); number += int64(options.Connections) {
+				mine = append(mine, visitor{address: addressOf(number)})
+			}
+			if len(mine) == 0 {
+				mine = append(mine, visitor{address: addressOf(int64(worker))})
+			}
+			current := 0
+			page := 0
 			var answer bytes.Buffer
 			sent := false
 			for due := range tickets {
@@ -167,9 +199,16 @@ func Run(ctx context.Context, httpClient *http.Client, options Options) Result {
 				offered.Add(1)
 				if !sent {
 					sent = true
-					used.Add(1)
 				}
-				status, err := send(ctx, httpClient, options.URL, options.Payload, &v, options.Token, &answer)
+				// The visitor: **the next one in this worker's share** — the
+				// visitors take turns on the connection.
+				v := &mine[current]
+				current = (current + 1) % len(mine)
+				seen[worker][v.address] = struct{}{}
+				// The page: the traffic visits more than one.
+				payload := payloads[page]
+				page = (page + 1) % len(payloads)
+				status, err := send(ctx, httpClient, options.URL, payload, v, options.Token, &answer)
 				switch {
 				case err != nil:
 					other.Add(1)
@@ -198,7 +237,8 @@ func Run(ctx context.Context, httpClient *http.Client, options Options) Result {
 					other.Add(1)
 					failuresLock.Lock()
 					if len(failures) < 10 {
-						failures = append(failures, fmt.Sprintf("the server said %d", status))
+						failures = append(failures, fmt.Sprintf(
+							"the server said %d: %s", status, string(answer.Bytes())))
 					}
 					failuresLock.Unlock()
 				}
@@ -219,10 +259,12 @@ func Run(ctx context.Context, httpClient *http.Client, options Options) Result {
 		Refused:  refused.Load(),
 		Other:    other.Load(),
 		Seconds:  seconds,
-		Visitors: used.Load(),
 	}
-	for _, seen := range visits {
-		result.Visits += int64(len(seen))
+	for _, named := range visits {
+		result.Visits += int64(len(named))
+	}
+	for _, used := range seen {
+		result.Visitors += int64(len(used))
 	}
 	if seconds > 0 {
 		result.Achieved = float64(sent) / seconds

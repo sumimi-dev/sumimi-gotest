@@ -58,6 +58,10 @@ type Options struct {
 	Connections int
 	// The size of every payload, in bytes.
 	PayloadBytes int
+	// How many pages the traffic visits.
+	Pages int
+	// How many visitors the traffic has. Zero means "one per connection".
+	Visitors int
 	// How long to let the machine settle between two points.
 	//
 	// **This matters.** The server before this one has just written tens of
@@ -130,14 +134,15 @@ func measure(ctx context.Context, options Options, rate int) (report.Point, erro
 		return report.Point{}, err
 	}
 
-	body := client.Payload(website, options.PayloadBytes)
+	bodies := client.Payloads(website, client.Pages(options.Pages), options.PayloadBytes)
 	from := time.Now()
 	result := load.Run(ctx, HTTPClient(), load.Options{
 		URL:         baseURL + "/api/send",
-		Payload:     body,
+		Payloads:    bodies,
 		Rate:        rate,
 		Duration:    time.Duration(options.Seconds) * time.Second,
 		Connections: options.Connections,
+		Visitors:    options.Visitors,
 		// **The production path**: the client keeps the token the server
 		// hands it and sends it back, so the rows of a visit share one
 		// start — the way they do on a real site.
@@ -158,7 +163,7 @@ func measure(ctx context.Context, options Options, rate int) (report.Point, erro
 		Other:        result.Other,
 		Seconds:      result.Seconds,
 		Achieved:     result.Achieved,
-		PayloadBytes: len(body),
+		PayloadBytes: len(bodies[0]),
 		Visitors:     result.Visitors,
 		Visits:       result.Visits,
 	}
@@ -174,7 +179,7 @@ func measure(ctx context.Context, options Options, rate int) (report.Point, erro
 	if err != nil {
 		return report.Point{}, err
 	}
-	agreement := client.Agree(result.Accepted, result.Visitors, result.Visits, metrics)
+	agreement := client.Agree(result.Accepted, result.Other, result.Visitors, result.Visits, metrics)
 	point.Agreement = &agreement
 
 	// The peak: **the server's own account** first.

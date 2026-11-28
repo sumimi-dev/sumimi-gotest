@@ -102,6 +102,8 @@ func loadCommand(arguments []string) {
 	seconds := flags.Int("seconds", 20, "how long to run")
 	connections := flags.Int("connections", 64, "how many connections to spread it over")
 	payloadBytes := flags.Int("payload-bytes", 0, "the size of every payload, in bytes")
+	pages := flags.Int("pages", 10, "how many pages the traffic visits")
+	visitors := flags.Int("visitors", 0, "how many visitors the traffic has (0: one per connection)")
 	token := flags.Bool("token", true, "whether the client sends the session token back")
 	out := flags.String("out", "", "write the JSON result to this file")
 	_ = flags.Parse(arguments)
@@ -116,16 +118,17 @@ func loadCommand(arguments []string) {
 		fail("could not create the website: %v", err)
 	}
 
-	body := client.Payload(website, *payloadBytes)
+	bodies := client.Payloads(website, client.Pages(*pages), *payloadBytes)
 	before, _ := api.Heartbeat(ctx)
 
 	started := time.Now()
 	result := load.Run(ctx, sweep.HTTPClient(), load.Options{
 		URL:         server.baseURL() + "/api/send",
-		Payload:     body,
+		Payloads:    bodies,
 		Rate:        *rate,
 		Duration:    time.Duration(*seconds) * time.Second,
 		Connections: *connections,
+		Visitors:    *visitors,
 		Token:       *token,
 	})
 	ended := time.Now()
@@ -160,7 +163,7 @@ func loadCommand(arguments []string) {
 	if err != nil {
 		fail("could not read the report: %v", err)
 	}
-	agreement = client.Agree(result.Accepted, result.Visitors, result.Visits, metrics)
+	agreement = client.Agree(result.Accepted, result.Other, result.Visitors, result.Visits, metrics)
 	if agreement.OK {
 		fmt.Printf("the check:      the server and the tool agree — %s page views, %s visitors, %s visits\n",
 			group(agreement.Pageviews), group(agreement.Visitors), group(agreement.Views))
@@ -174,7 +177,8 @@ func loadCommand(arguments []string) {
 		"achievedRate":   result.Achieved,
 		"seconds":        result.Seconds,
 		"connections":    *connections,
-		"payloadBytes":   len(body),
+		"payloadBytes":   len(bodies[0]),
+		"website":        website,
 		"token":          *token,
 		"sent":           result.Offered,
 		"accepted":       result.Accepted,
