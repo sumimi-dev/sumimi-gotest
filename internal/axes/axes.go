@@ -17,6 +17,7 @@ package axes
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io/fs"
 	"math"
@@ -197,15 +198,30 @@ func charts(backends []report.AxisBackend) []report.Chart {
 		}
 	}
 	if ranges > 0 {
-		rangeLabels := make([]string, 0, ranges)
+		// **The ranges that answered.** A range the server refused is not
+		// plotted as zero — it is left out, because a zero would read as
+		// "instant".
+		plot := make([]int, 0, ranges)
 		for index := 0; index < ranges; index++ {
+			refused := false
+			for _, backend := range backends {
+				if index < len(backend.Reports) && backend.Reports[index].Refused {
+					refused = true
+				}
+			}
+			if !refused {
+				plot = append(plot, index)
+			}
+		}
+		rangeLabels := make([]string, 0, len(plot))
+		for range plot {
 			rangeLabels = append(rangeLabels, "")
 		}
 		series := make([]draw.Series, 0, len(backends))
-		ratio := make([]float64, 0, ranges)
+		ratio := make([]float64, 0, len(plot))
 		for _, backend := range backends {
-			values := make([]float64, 0, ranges)
-			for index := 0; index < ranges; index++ {
+			values := make([]float64, 0, len(plot))
+			for _, index := range plot {
 				if index < len(backend.Reports) {
 					values = append(values, float64(backend.Reports[index].Milliseconds))
 					rangeLabels[index] = fmt.Sprintf("%d days", backend.Reports[index].Days)
@@ -219,7 +235,7 @@ func charts(backends []report.AxisBackend) []report.Chart {
 			})
 		}
 		// The ratio: the first engine against the fastest one.
-		for index := 0; index < ranges; index++ {
+		for index := 0; index < len(plot); index++ {
 			fastest := 0.0
 			for _, one := range series {
 				if one.Values[index] > 0 && (fastest == 0 || one.Values[index] < fastest) {
@@ -335,7 +351,18 @@ func measure(ctx context.Context, options Options, backend string) (report.AxisB
 		start := end.AddDate(0, 0, -days)
 		elapsed, _, err := api.Stats(ctx, website, start.UnixMilli(), end.UnixMilli())
 		if err != nil {
-			return measured, directory, err
+			// **A refusal is a result.** The engine ran out of its budget and
+			// the report did not fit — that is one of the things the
+			// measurement is about, not a failure of the measurement.
+			var refused *client.RefusedError
+			if !errors.As(err, &refused) {
+				return measured, directory, err
+			}
+			measured.Reports = append(measured.Reports, report.AxisPoint{
+				Days:    days,
+				Refused: true,
+			})
+			continue
 		}
 		measured.Reports = append(measured.Reports, report.AxisPoint{
 			Days:         days,
@@ -453,9 +480,18 @@ func measureLimits(ctx context.Context, options Options, directory string) ([]re
 		elapsed, _, err := api.Stats(ctx, website, start.UnixMilli(), end.UnixMilli())
 		close(stop)
 		watcher.Wait()
+
+		// **A refusal is a result**: the report did not fit this limit, and
+		// that is what the limit costs. The row is recorded and the
+		// measurement goes on.
+		refused := false
 		if err != nil {
-			started.Stop()
-			return out, err
+			var answer *client.RefusedError
+			if !errors.As(err, &answer) {
+				started.Stop()
+				return out, err
+			}
+			refused = true
 		}
 
 		// The peak: the server's own account of itself, or the kernel's.
@@ -468,13 +504,17 @@ func measureLimits(ctx context.Context, options Options, directory string) ([]re
 			peak = started.PeakBytes()
 		}
 
-		out = append(out, report.AxisLimit{
+		row := report.AxisLimit{
 			Limit:        limit,
 			Days:         options.Days,
-			Milliseconds: elapsed.Milliseconds(),
 			SpillBytes:   spilled,
 			PeakRSSBytes: peak,
-		})
+			Refused:      refused,
+		}
+		if !refused {
+			row.Milliseconds = elapsed.Milliseconds()
+		}
+		out = append(out, row)
 	}
 	return out, nil
 }

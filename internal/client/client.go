@@ -67,6 +67,23 @@ func (c *Client) URL(path string) string {
 // The token, once there is one.
 func (c *Client) Token() string { return c.token }
 
+// RefusedError: the server answered, and the answer was no.
+//
+// **A refusal is a measurement, not a failure.** The engine ran out of its
+// budget — the report did not fit — and that is one of the things the
+// measurement is about: what the limit costs. The caller decides whether to
+// record it or to stop.
+type RefusedError struct {
+	// The status the server answered with.
+	Status int
+	// The body it answered with — the reason, in the server's words.
+	Body string
+}
+
+func (e *RefusedError) Error() string {
+	return fmt.Sprintf("the report was refused: %d %s", e.Status, e.Body)
+}
+
 // Login: `POST /api/login` — the answer carries the token.
 func (c *Client) Login(ctx context.Context, user, password string) error {
 	body, err := json.Marshal(map[string]string{
@@ -177,7 +194,7 @@ func (c *Client) Stats(ctx context.Context, website string, startAt, endAt int64
 		return elapsed, nil, err
 	}
 	if status != http.StatusOK {
-		return elapsed, nil, fmt.Errorf("the report was refused: %d %s", status, answer)
+		return elapsed, nil, &RefusedError{Status: status, Body: string(answer)}
 	}
 	var metrics Metrics
 	if err := json.Unmarshal(answer, &metrics); err != nil {

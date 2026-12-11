@@ -59,6 +59,8 @@ type AxisLimit struct {
 	SpillBytes uint64 `json:"spillBytes,omitempty"`
 	// The server's peak resident set, in bytes.
 	PeakRSSBytes uint64 `json:"peakRssBytes,omitempty"`
+	// The server refused the report at this limit: it did not fit.
+	Refused bool `json:"refused,omitempty"`
 }
 
 // AxisBackend: one engine's numbers.
@@ -103,6 +105,8 @@ type AxisPoint struct {
 	Days int `json:"days"`
 	// How long the **first** call for that range took — the cache was cold.
 	Milliseconds int64 `json:"milliseconds"`
+	// The server refused the report: it did not fit the engine's budget.
+	Refused bool `json:"refused,omitempty"`
 }
 
 // NewAxes: an empty axes report, stamped with the moment and the machine.
@@ -181,11 +185,14 @@ func (a AxesReport) Markdown() string {
 		}
 		out.WriteString("| " + label + " |")
 		for _, backend := range a.Backends {
-			if index < len(backend.Reports) {
+			switch {
+			case index >= len(backend.Reports):
+				out.WriteString(" — |")
+			case backend.Reports[index].Refused:
+				out.WriteString(" **refused** |")
+			default:
 				out.WriteString(fmt.Sprintf(" %.1f ms |",
 					float64(backend.Reports[index].Milliseconds)))
-			} else {
-				out.WriteString(" — |")
 			}
 		}
 		out.WriteString("\n")
@@ -195,14 +202,19 @@ func (a AxesReport) Markdown() string {
 	if len(a.Limits) > 0 {
 		out.WriteString("\n## The limit's trade\n\n")
 		out.WriteString("**The same history, the same report, several engine limits.** " +
-			"The answer is the same at every limit — what changes is the time, the " +
-			"memory and the disk.\n\n")
+			"The answer is the same at every limit that fits — what changes is the time, " +
+			"the memory and the disk. **At the limit where the report no longer fits, " +
+			"the server refuses it** — that is the trade, measured.\n\n")
 		out.WriteString("| the engine's limit | the report | the peak memory | the spill on disk |\n")
 		out.WriteString("| --- | ---: | ---: | ---: |\n")
 		for _, limit := range a.Limits {
-			out.WriteString(fmt.Sprintf("| %s | %.1f ms | %s | %s |\n",
+			report := fmt.Sprintf("%.1f ms", float64(limit.Milliseconds))
+			if limit.Refused {
+				report = "**refused**"
+			}
+			out.WriteString(fmt.Sprintf("| %s | %s | %s | %s |\n",
 				limit.Limit,
-				float64(limit.Milliseconds),
+				report,
 				size(limit.PeakRSSBytes),
 				size(limit.SpillBytes),
 			))
