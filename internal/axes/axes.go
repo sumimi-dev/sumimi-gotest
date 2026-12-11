@@ -160,14 +160,20 @@ func charts(backends []report.AxisBackend) []report.Chart {
 		// against is a different amount of work), so "the longest" has to
 		// mean the longest **range**, or the chart says something the table
 		// does not.
+		// **The longest range that answered.** A refused range is not the
+		// longest — it is the one that did not fit, and plotting it as zero
+		// would read as "instant".
 		widest := 0
 		for _, report := range backend.Reports {
+			if report.Refused {
+				continue
+			}
 			if report.Days > widest {
 				widest = report.Days
 			}
 		}
 		for _, report := range backend.Reports {
-			if report.Days == widest {
+			if report.Days == widest && !report.Refused {
 				longest = append(longest, float64(report.Milliseconds))
 				break
 			}
