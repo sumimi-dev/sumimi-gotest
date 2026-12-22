@@ -1,11 +1,12 @@
 // Command sumimi-gotest measures a Sumimi server.
 //
-// Four commands:
+// Five commands:
 //
 //	load   — send traffic at a rate and count what came back
 //	probe — what the server says about itself
 //	sweep  — the matrix: a rate curve, written as a report
 //	axes   — the trade between the engines, on the same history
+//	corpus — the real data, fetched and opened
 //
 // The tool is written in Go and uses nothing but the standard library, so it
 // is one static file that runs anywhere — on the machine being measured, or
@@ -24,6 +25,7 @@ import (
 
 	"github.com/sumimi-dev/sumimi-gotest/internal/axes"
 	"github.com/sumimi-dev/sumimi-gotest/internal/client"
+	"github.com/sumimi-dev/sumimi-gotest/internal/corpus"
 	"github.com/sumimi-dev/sumimi-gotest/internal/load"
 	"github.com/sumimi-dev/sumimi-gotest/internal/report"
 	"github.com/sumimi-dev/sumimi-gotest/internal/sweep"
@@ -48,6 +50,8 @@ func main() {
 		sweepCommand(arguments)
 	case "axes":
 		axesCommand(arguments)
+	case "corpus":
+		corpusCommand(arguments)
 	case "version", "--version":
 		fmt.Println(version)
 	case "help", "--help", "-h":
@@ -67,8 +71,10 @@ func usage() {
   probe  --host 127.0.0.1 --port 3000
   sweep  --host 127.0.0.1 --port 3000 --rates 5000,10000,20000 --out report.md
   axes   --binary ./sumimi --backends duckdb,sqlite --days 1095 --out axes.md
+  corpus --version v1 --out corpus
 
 The password comes from SUMIMI_ADMIN_PASSWORD when the flag is not given.
+The corpus key comes from SUMIMI_CORPUS_KEY when the flag is not given.
 `)
 }
 
@@ -361,6 +367,41 @@ func axesCommand(arguments []string) {
 		}
 		fmt.Printf("the machine:    %s\n", *jsonOut)
 	}
+}
+
+// corpusCommand: fetch the real data the measurements run on.
+//
+// **The key comes from the environment** — it is a secret, and a secret on
+// the command line is a secret in the shell history. The flag is there for
+// the times the environment is not the way.
+func corpusCommand(arguments []string) {
+	flags := flag.NewFlagSet("corpus", flag.ExitOnError)
+	version := flags.String("version", "v1", "the version of the corpus")
+	out := flags.String("out", "corpus", "the directory the corpus goes into")
+	repo := flags.String("repo", corpus.DefaultRepo, "the repo the release is on")
+	base := flags.String("base", "", "where the assets are, when they are not on the release (a mirror, a local server)")
+	keyEnv := flags.String("key-env", corpus.DefaultKeyEnv, "the environment variable the master key comes in")
+	key := flags.String("key", "", "the master key (base64) — the environment is the better way")
+	_ = flags.Parse(arguments)
+
+	result, err := corpus.Fetch(context.Background(), corpus.Options{
+		Version: *version,
+		Out:     *out,
+		Repo:    *repo,
+		Base:    *base,
+		KeyEnv:  *keyEnv,
+		Key:     *key,
+	})
+	if err != nil {
+		fail("the corpus failed: %v", err)
+	}
+
+	fmt.Printf("the corpus:     %s\n", result.Directory)
+	fmt.Printf("the sites:      %d\n", result.Manifest.Totals.Sites)
+	fmt.Printf("the rows:       %s\n", group(result.Manifest.Totals.Rows))
+	fmt.Printf("the span:       %s → %s\n", result.Manifest.Totals.From, result.Manifest.Totals.To)
+	fmt.Printf("the bytes:      %s\n", size(uint64(result.Manifest.Totals.Bytes)))
+	fmt.Println("the check:      every file matches the manifest — the bytes and the hash")
 }
 
 // parseFractions: the ranges, as fractions of the history.

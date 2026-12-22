@@ -1,7 +1,8 @@
 # sumimi-gotest
 
 The measuring instrument for [Sumimi](https://github.com/sumimi-dev/sumimi) — a
-**load generator** and a **probe**, written in Go.
+**load generator**, a **probe**, and the hand that fetches the **real data**
+the measurements run on, written in Go.
 
 * **One static file, no dependencies.** It runs on the machine being measured,
   or on another one over the network, with nothing installed but the server and
@@ -11,7 +12,7 @@ The measuring instrument for [Sumimi](https://github.com/sumimi-dev/sumimi) — 
   not which machine measured. A number without its machine is not a
   measurement.
 
-## The four commands
+## The five commands
 
 ```bash
 # What does the server say about itself?
@@ -26,10 +27,51 @@ sumimi-gotest sweep --host 127.0.0.1 --port 3000 \
 
 # The trade between the engines, on the same history.
 sumimi-gotest axes --binary ./sumimi --backends duckdb,sqlite --days 1095
+
+# The real data, fetched and opened.
+sumimi-gotest corpus --version v1 --out corpus
 ```
 
 The password comes from `SUMIMI_ADMIN_PASSWORD` when `--password` is not
+given. The corpus key comes from `SUMIMI_CORPUS_KEY` when `--key` is not
 given.
+
+## The corpus
+
+**The measurements want a real history.** A synthetic one does not have the
+shape of the data a real site produces, and the numbers it gives are not the
+numbers a real one gives.
+
+**The corpus is a real one** — a umami (v2.20.2) PostgreSQL snapshot,
+converted to the sumimi shape and published on the release of this repo:
+[corpus-v1](https://github.com/sumimi-dev/sumimi-gotest/releases/tag/corpus-v1).
+
+| | |
+| --- | --- |
+| the sites | 8 |
+| the rows | 7,344,377 |
+| the span | 2023-03-09 → 2026-11-27 |
+| the bytes | 162,896,126 |
+| the shape | the sumimi schema v20 — 59 columns |
+
+**The ciphertext is public; the key is not.** The container is AES-256-GCM
+with the key derived through HKDF-SHA256, and the master key lives in the
+`sumimi-dev/testdata` repo and in the Actions secret of the repo that runs
+the measurement. The manifest travels in the clear, so the shape of the data
+is readable by anybody.
+
+**The tool does the fetching** — download, open, unpack, and check every
+file against the manifest (the bytes and the hash):
+
+```bash
+export SUMIMI_CORPUS_KEY="<the secret>"
+sumimi-gotest corpus --version v1 --out corpus
+```
+
+**Two ways to fetch** — the browser's download URL first, the API's asset
+endpoint second; they are different machines, and a network that cannot
+reach one can still reach the other. `--base` points the tool somewhere else
+entirely (a mirror, a local server).
 
 ## The traffic has a shape
 
@@ -118,6 +160,11 @@ go test ./...
 
 The release workflow builds the six platforms — macOS, Linux and Windows, each
 in arm64 and x64 — and attaches them to the release.
+
+**Go 1.27** — the tool is built with the latest release of the 1.27 line
+(1.27.5), because the standard library is where the corpus container comes
+from (`crypto/hkdf` arrived in 1.24) and because a version that has left
+support is a version with no security fixes.
 
 ## Licence
 

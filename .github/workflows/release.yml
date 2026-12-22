@@ -35,7 +35,7 @@ jobs:
 
       - uses: actions/setup-go@v5
         with:
-          go-version: '1.22'
+          go-version: '1.27.5'
 
       # The six targets. `CGO_ENABLED=0` is what makes them static: the file
       # has to run on a machine with nothing on it.
