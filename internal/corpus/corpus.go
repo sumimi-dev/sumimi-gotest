@@ -350,8 +350,8 @@ func hashFile(path string) (string, error) {
 // local server), that is where they are fetched from, and there is nothing to
 // fall back to.
 //
-// **Fifteen minutes** — the corpus is 160 megabytes, and the release assets
-// have been seen to take half a minute to answer the first time.
+// **The release assets answer slowly** — half a minute to the first byte has
+// been seen, and a slow link makes the whole thing take twenty minutes.
 func download(ctx context.Context, options Options, name string) ([]byte, error) {
 	if options.Base != "" {
 		url := fmt.Sprintf("%s/%s", strings.TrimSuffix(options.Base, "/"), name)
@@ -375,6 +375,11 @@ func download(ctx context.Context, options Options, name string) ([]byte, error)
 }
 
 // fetch: the bytes at a URL.
+//
+// **Thirty minutes** — the corpus is 160 megabytes. On a good link that is
+// a minute; on a slow one (measured: 130 KB/s from a laptop) it is twenty
+// minutes, and a timeout that cuts it off turns a slow answer into no
+// answer.
 func fetch(ctx context.Context, url, accept string) ([]byte, error) {
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
@@ -383,7 +388,7 @@ func fetch(ctx context.Context, url, accept string) ([]byte, error) {
 	if accept != "" {
 		request.Header.Set("Accept", accept)
 	}
-	client := &http.Client{Timeout: 15 * time.Minute}
+	client := &http.Client{Timeout: 30 * time.Minute}
 	response, err := client.Do(request)
 	if err != nil {
 		return nil, err
