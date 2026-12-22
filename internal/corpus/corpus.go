@@ -17,7 +17,7 @@
 // derived with HKDF-SHA256 (`crypto/hkdf`) — all in the standard library.
 //
 // **A second implementation** — the format is also implemented by the tool
-// that packs the corpus (the private `sumimi-dev/testdata` repo). Two
+// that packs the corpus (the private `sumimi-dev/corpus` repo). Two
 // implementations, one format: if the two disagree, the format is wrong, and
 // the corpus is not worth measuring on.
 package corpus
@@ -49,7 +49,7 @@ const Magic = "SUMIMI01"
 const Version byte = 1
 
 // Info: the HKDF label.
-const Info = "sumimi-testdata"
+const Info = "sumimi-corpus"
 
 // headerLength: the magic, the version and the nonce.
 const headerLength = len(Magic) + 1 + 12
@@ -155,8 +155,8 @@ func Fetch(ctx context.Context, options Options) (*Result, error) {
 		return nil, err
 	}
 
-	manifestName := fmt.Sprintf("sumimi-testdata-%s.manifest.json", options.Version)
-	assetName := fmt.Sprintf("sumimi-testdata-%s.tar.enc", options.Version)
+	manifestName := fmt.Sprintf("sumimi-corpus-%s.manifest.json", options.Version)
+	assetName := fmt.Sprintf("sumimi-corpus-%s.tar.enc", options.Version)
 
 	manifestRaw, err := download(ctx, options, manifestName)
 	if err != nil {

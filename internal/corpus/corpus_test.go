@@ -17,7 +17,7 @@ import (
 // The container, written the way the tool that packs the corpus writes it.
 //
 // **The tests need a container to open**, and the tool that writes them is
-// private (the `sumimi-dev/testdata` repo), so the writing side lives here,
+// private (the `sumimi-dev/corpus` repo), so the writing side lives here,
 // in the tests. Two implementations of the format, and the published corpus
 // is the one that proves they agree.
 func seal(t *testing.T, master, plaintext []byte) []byte {

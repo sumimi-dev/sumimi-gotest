@@ -56,7 +56,7 @@ converted to the sumimi shape and published on the release of this repo:
 
 **The ciphertext is public; the key is not.** The container is AES-256-GCM
 with the key derived through HKDF-SHA256, and the master key lives in the
-`sumimi-dev/testdata` repo and in the Actions secret of the repo that runs
+`sumimi-dev/corpus` repo and in the Actions secret of the repo that runs
 the measurement. The manifest travels in the clear, so the shape of the data
 is readable by anybody.
 
