@@ -36,6 +36,9 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: '1.27.5'
+          # The tool has no dependencies, so there is nothing to cache —
+          # and the default cache looks for a go.sum that does not exist.
+          cache: false
 
       # The six targets. `CGO_ENABLED=0` is what makes them static: the file
       # has to run on a machine with nothing on it.
