@@ -12,19 +12,19 @@ import (
 // 13, ERROR is 17, FATAL is 21 ⇒ ⇒ ⇒ — so a reader of the file knows what
 // the severity means without looking it up ⇒ ⇒ ⇒ ⇒.
 var severities = []severity{
-	{"TRACE", 1, 2},
-	{"DEBUG", 5, 8},
-	{"INFO", 9, 58},
-	{"WARN", 13, 17},
-	{"ERROR", 17, 12},
-	{"FATAL", 21, 3},
+	{"TRACE", 1, 20},
+	{"DEBUG", 5, 80},
+	{"INFO", 9, 800},
+	{"WARN", 13, 70},
+	{"ERROR", 17, 25},
+	{"FATAL", 21, 5},
 }
 
 // A severity: its text, its number, and how much of it there is.
 type severity struct {
 	Text   string
 	Number int
-	// How many of a hundred records carry it, outside the burst.
+	// How many of a thousand records carry it, outside the burst.
 	Weight int
 }
 
@@ -56,7 +56,7 @@ func makeRecords(rng *rand.Rand, service serviceTemplate, config Config, start, 
 			// it says is a failure ⇒ ⇒ ⇒ — which is what makes the window
 			// worth filtering for ⇒ ⇒ ⇒ ⇒.
 			picked = pickSeverityWeighted(rng, map[string]int{
-				"TRACE": 0, "DEBUG": 2, "INFO": 8, "WARN": 10, "ERROR": 60, "FATAL": 20,
+				"TRACE": 0, "DEBUG": 20, "INFO": 80, "WARN": 100, "ERROR": 600, "FATAL": 200,
 			})
 		}
 
