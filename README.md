@@ -12,7 +12,7 @@ the measurements run on, written in Go.
   not which machine measured. A number without its machine is not a
   measurement.
 
-## The five commands
+## The six commands
 
 ```bash
 # What does the server say about itself?
@@ -30,6 +30,10 @@ sumimi-gotest axes --binary ./sumimi --backends duckdb,sqlite --days 1095
 
 # The real data, fetched and opened.
 sumimi-gotest corpus --version v1 --out corpus
+
+# The telemetry: a dataset, sent and read back.
+sumimi-gotest otel gen --out dataset --seed 20260101 --services 5 --logs 20000
+sumimi-gotest otel bench --dir dataset --url http://127.0.0.1:3000 --token TOKEN
 ```
 
 The password comes from `SUMIMI_ADMIN_PASSWORD` when `--password` is not
@@ -72,6 +76,22 @@ sumimi-gotest corpus --version v1 --out corpus
 endpoint second; they are different machines, and a network that cannot
 reach one can still reach the other. `--base` points the tool somewhere else
 entirely (a mirror, a local server).
+
+## The telemetry
+
+**The OpenTelemetry path needs data too** — the receivers (`POST /v1/logs`,
+`POST /v1/metrics`) and the three reads. The dataset is **synthetic and made
+on demand**: it holds no real traffic, so it needs no key and no release
+asset, and the seed on the command line makes it reproducible byte for byte.
+
+It is shaped like a real fleet — a gateway, an api, a worker, a search
+service, a frontend — and every service instance carries the well-known
+attributes (`host.*`, `container.*`, `cloud.*`, `process.*`, `service.*`) the
+server types into columns of their own. The metrics cover all five kinds the
+server knows, and one service fails hard inside a named window, so a filter
+on the time and the severity has something to find.
+
+See [`internal/otel/README.md`](internal/otel/README.md).
 
 ## The traffic has a shape
 

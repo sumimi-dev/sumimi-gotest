@@ -1,12 +1,13 @@
 // Command sumimi-gotest measures a Sumimi server.
 //
-// Five commands:
+// Six commands:
 //
 //	load   — send traffic at a rate and count what came back
 //	probe — what the server says about itself
 //	sweep  — the matrix: a rate curve, written as a report
 //	axes   — the trade between the engines, on the same history
 //	corpus — the real data, fetched and opened
+//	otel   — the telemetry: a dataset, sent and read back
 //
 // The tool is written in Go and uses nothing but the standard library, so it
 // is one static file that runs anywhere — on the machine being measured, or
@@ -18,6 +19,7 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"net/http"
 	"os"
 	"strconv"
 	"strings"
@@ -27,6 +29,7 @@ import (
 	"github.com/sumimi-dev/sumimi-gotest/internal/client"
 	"github.com/sumimi-dev/sumimi-gotest/internal/corpus"
 	"github.com/sumimi-dev/sumimi-gotest/internal/load"
+	"github.com/sumimi-dev/sumimi-gotest/internal/otel"
 	"github.com/sumimi-dev/sumimi-gotest/internal/report"
 	"github.com/sumimi-dev/sumimi-gotest/internal/sweep"
 )
@@ -52,6 +55,8 @@ func main() {
 		axesCommand(arguments)
 	case "corpus":
 		corpusCommand(arguments)
+	case "otel":
+		otelCommand(arguments)
 	case "version", "--version":
 		fmt.Println(version)
 	case "help", "--help", "-h":
@@ -72,6 +77,9 @@ func usage() {
   sweep  --host 127.0.0.1 --port 3000 --rates 5000,10000,20000 --out report.md
   axes   --binary ./sumimi --backends duckdb,sqlite --days 1095 --out axes.md
   corpus --version v1 --out corpus
+  otel   gen --out dataset --seed 1 --services 5 --logs 20000 --minutes 60
+  otel   send --dir dataset --url http://127.0.0.1:3000 --token TOKEN
+  otel   bench --dir dataset --url http://127.0.0.1:3000 --token TOKEN
 
 The password comes from SUMIMI_ADMIN_PASSWORD when the flag is not given.
 The corpus key comes from SUMIMI_CORPUS_KEY when the flag is not given.
@@ -402,6 +410,176 @@ func corpusCommand(arguments []string) {
 	fmt.Printf("the span:       %s → %s\n", result.Manifest.Totals.From, result.Manifest.Totals.To)
 	fmt.Printf("the bytes:      %s\n", size(uint64(result.Manifest.Totals.Bytes)))
 	fmt.Println("the check:      every file matches the manifest — the bytes and the hash")
+}
+
+// otelCommand: the telemetry — a dataset, sent and read back.
+//
+// **Three steps** ⇒ ⇒ — make the dataset, send it, measure the reading of
+// it ⇒ ⇒ ⇒ — and each one can be run on its own, because the dataset is on
+// the disk and the tool does not have to be running for it to be there
+// ⇒ ⇒ ⇒ ⇒.
+func otelCommand(arguments []string) {
+	if len(arguments) == 0 {
+		fmt.Fprintln(os.Stderr, "sumimi-gotest otel: gen, send or bench")
+		os.Exit(2)
+	}
+	switch arguments[0] {
+	case "gen":
+		otelGenCommand(arguments[1:])
+	case "send":
+		otelSendCommand(arguments[1:])
+	case "bench":
+		otelBenchCommand(arguments[1:])
+	default:
+		fmt.Fprintf(os.Stderr, "unknown otel command: %s\n", arguments[0])
+		os.Exit(2)
+	}
+}
+
+// otelGenCommand: make the dataset.
+func otelGenCommand(arguments []string) {
+	flags := flag.NewFlagSet("otel gen", flag.ExitOnError)
+	out := flags.String("out", "otel-dataset", "the directory the dataset goes into")
+	seed := flags.Uint64("seed", otel.DefaultConfig().Seed, "the seed of the generator")
+	services := flags.Int("services", otel.DefaultConfig().Services, "how many services the dataset has")
+	logs := flags.Int("logs", otel.DefaultConfig().Logs, "how many log records the dataset has")
+	minutes := flags.Int("minutes", otel.DefaultConfig().Minutes, "how many minutes the dataset spans")
+	end := flags.Int64("end", 0, "the end of the range, in nanoseconds since the epoch (0: now)")
+	batch := flags.Int("batch", otel.DefaultConfig().Batch, "how many records go into one file")
+	maxBytes := flags.Int("max-bytes", otel.DefaultConfig().MaxBytes, "how many bytes one file may take")
+	_ = flags.Parse(arguments)
+
+	dataset, err := otel.Generate(otel.Config{
+		Seed:     *seed,
+		Services: *services,
+		Logs:     *logs,
+		Minutes:  *minutes,
+		End:      *end,
+		Batch:    *batch,
+		MaxBytes: *maxBytes,
+	})
+	if err != nil {
+		fail("the dataset could not be made: %v", err)
+	}
+	if err := dataset.Write(*out); err != nil {
+		fail("the dataset could not be written: %v", err)
+	}
+
+	fmt.Printf("the dataset:    %s\n", *out)
+	fmt.Printf("the services:   %d\n", dataset.Manifest.Params.Services)
+	fmt.Printf("the records:    %s log records, %s metric points\n",
+		group(int64(dataset.Manifest.Totals.LogRecords)), group(int64(dataset.Manifest.Totals.MetricPoints)))
+	fmt.Printf("the files:      %d\n", dataset.Manifest.Totals.Files)
+	fmt.Printf("the range:      %s → %s\n",
+		time.Unix(0, dataset.Manifest.Params.EndUnixNano-int64(dataset.Manifest.Params.Minutes)*60*int64(time.Second)).UTC().Format(time.RFC3339),
+		time.Unix(0, dataset.Manifest.Params.EndUnixNano).UTC().Format(time.RFC3339))
+	fmt.Printf("the burst:      %s, %s → %s\n", dataset.Manifest.Burst.Service,
+		time.Unix(0, dataset.Manifest.Burst.StartUnixNano).UTC().Format(time.RFC3339),
+		time.Unix(0, dataset.Manifest.Burst.EndUnixNano).UTC().Format(time.RFC3339))
+}
+
+// otelSendCommand: send the dataset to a server.
+func otelSendCommand(arguments []string) {
+	flags := flag.NewFlagSet("otel send", flag.ExitOnError)
+	dir := flags.String("dir", "otel-dataset", "the directory the dataset is in")
+	url := flags.String("url", "http://127.0.0.1:3000", "the server's base URL")
+	token := flags.String("token", os.Getenv("SUMIMI_API_TOKEN"), "the bearer token (the environment is the better way)")
+	concurrency := flags.Int("concurrency", 4, "how many files are in flight at once")
+	user := flags.String("user", "admin", "the user to log in with, when there is no token")
+	password := flags.String("password", os.Getenv("SUMIMI_ADMIN_PASSWORD"), "the password, when there is no token")
+	_ = flags.Parse(arguments)
+
+	bearer, err := otelBearer(context.Background(), *url, *token, *user, *password)
+	if err != nil {
+		fail("could not get a token: %v", err)
+	}
+
+	result, err := otel.Send(context.Background(), *dir, otel.SendOptions{
+		BaseURL:     *url,
+		Token:       bearer,
+		Concurrency: *concurrency,
+	})
+	if err != nil {
+		fail("the dataset could not be sent: %v", err)
+	}
+	printSendResult(result)
+}
+
+// otelBenchCommand: send the dataset, then measure the reading of it.
+func otelBenchCommand(arguments []string) {
+	flags := flag.NewFlagSet("otel bench", flag.ExitOnError)
+	dir := flags.String("dir", "otel-dataset", "the directory the dataset is in")
+	url := flags.String("url", "http://127.0.0.1:3000", "the server's base URL")
+	token := flags.String("token", os.Getenv("SUMIMI_API_TOKEN"), "the bearer token (the environment is the better way)")
+	concurrency := flags.Int("concurrency", 4, "how many files are in flight at once")
+	limit := flags.Int("limit", 1000, "how many rows a read asks for")
+	user := flags.String("user", "admin", "the user to log in with, when there is no token")
+	password := flags.String("password", os.Getenv("SUMIMI_ADMIN_PASSWORD"), "the password, when there is no token")
+	_ = flags.Parse(arguments)
+
+	bearer, err := otelBearer(context.Background(), *url, *token, *user, *password)
+	if err != nil {
+		fail("could not get a token: %v", err)
+	}
+
+	result, err := otel.Send(context.Background(), *dir, otel.SendOptions{
+		BaseURL:     *url,
+		Token:       bearer,
+		Concurrency: *concurrency,
+	})
+	if err != nil {
+		fail("the dataset could not be sent: %v", err)
+	}
+	printSendResult(result)
+
+	// **The reads are the measurement** ⇒ ⇒ — the sending is the setup ⇒ ⇒
+	// ⇒ — so the numbers that matter are the three answers and how long
+	// they took ⇒ ⇒ ⇒ ⇒.
+	httpClient := &http.Client{Timeout: 5 * time.Minute}
+	reads := []struct {
+		path string
+		name string
+	}{
+		{otel.ReadLogsPath + "?limit=" + strconv.Itoa(*limit), "the logs"},
+		{otel.ReadMetricsPath + "?limit=" + strconv.Itoa(*limit), "the metrics"},
+		{otel.ReadResourcesPath, "the resources"},
+	}
+	for _, read := range reads {
+		answer, err := otel.Read(context.Background(), httpClient, *url, bearer, read.path)
+		if err != nil {
+			fail("could not read %s: %v", read.name, err)
+		}
+		fmt.Printf("%-14s %s rows, %d bytes in %s\n", read.name+":", group(int64(answer.Rows)), answer.Bytes, answer.Wall.Round(time.Millisecond))
+	}
+}
+
+// printSendResult: what the sending did.
+func printSendResult(result *otel.SendResult) {
+	fmt.Printf("the files:      %d sent\n", result.Files)
+	fmt.Printf("the records:    %s log records, %s metric points\n",
+		group(int64(result.Records)), group(int64(result.Points)))
+	fmt.Printf("the wall time:  %s\n", result.Wall.Round(time.Millisecond))
+	fmt.Printf("the rate:       %.0f records/s, %.0f points/s\n", result.RecordsPerSecond, result.PointsPerSecond)
+	if len(result.Errors) > 0 {
+		fmt.Printf("the errors:     %s\n", strings.Join(result.Errors, "; "))
+	}
+}
+
+// otelBearer: the token the telemetry endpoints take.
+//
+// **A token is given, it is used** ⇒ ⇒ — a session token or an API key,
+// the server takes both ⇒ ⇒ ⇒ — and without one the tool logs in, because
+// the receiver is behind the same authentication as the rest of the API
+// ⇒ ⇒ ⇒ ⇒.
+func otelBearer(ctx context.Context, url, token, user, password string) (string, error) {
+	if token != "" {
+		return token, nil
+	}
+	api := client.New(url)
+	if err := api.Login(ctx, user, password); err != nil {
+		return "", err
+	}
+	return api.Token(), nil
 }
 
 // parseFractions: the ranges, as fractions of the history.
