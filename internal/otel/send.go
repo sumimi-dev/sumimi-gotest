@@ -15,6 +15,7 @@ import (
 	collectorlogsv1 "go.opentelemetry.io/proto/otlp/collector/logs/v1"
 	collectormetricsv1 "go.opentelemetry.io/proto/otlp/collector/metrics/v1"
 	collectortracev1 "go.opentelemetry.io/proto/otlp/collector/trace/v1"
+	"google.golang.org/grpc"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -50,9 +51,14 @@ const (
 // ⇒ ⇒ **The JSON one is the default** ⇒ ⇒ — it is the encoding the server's
 // parser reads today ⇒ ⇒ ⇒ — and the protobuf one is the official one, with
 // its own content type ⇒ ⇒ ⇒ ⇒.
+//
+// ⇒ ⇒ **The gRPC one is a transport, not a content type** ⇒ ⇒ — it carries
+// the protobuf files over the OTLP/gRPC services ⇒ ⇒ ⇒ — so it says
+// `protobuf` and `grpc` in one word ⇒ ⇒ ⇒ ⇒.
 const (
 	EncodingJSON     = "json"
 	EncodingProtobuf = "protobuf"
+	EncodingGRPC     = "grpc"
 )
 
 // DefaultSignals: **what a run sends when nothing is said** ⇒ ⇒ — the logs
@@ -73,14 +79,17 @@ type SendOptions struct {
 	// The signals to send — `logs`, `metrics`, `spans`. Empty means the
 	// default: the logs and the metrics.
 	Signals []string
-	// The encoding to send — `json` or `protobuf`. Empty means the JSON
-	// one.
+	// The encoding to send — `json`, `protobuf` or `grpc`. Empty means the
+	// JSON one.
 	//
 	// ⇒ ⇒ **The encoding says which files are sent** ⇒ ⇒ — the JSON files
 	// or the protobuf ones ⇒ ⇒ ⇒ — and the content type with them ⇒ ⇒ ⇒ ⇒.
 	Encoding string
 	// The client to send with. Nil means a fresh one.
 	HTTP *http.Client
+	// The gRPC channel to send with. Nil means a fresh one, dialed from the
+	// base URL's host and port.
+	GRPC *grpc.ClientConn
 }
 
 // SendResult: what the sending did.
@@ -109,6 +118,11 @@ type SendResult struct {
 // ⇒ ⇒ **The signals say what is sent at all** ⇒ ⇒ — the logs and the metrics
 // go to their own receivers, the spans to theirs ⇒ ⇒ ⇒ — and a signal that
 // was not asked for is not sent ⇒ ⇒ ⇒ ⇒.
+//
+// ⇒ ⇒ **The encoding says how it travels** ⇒ ⇒ — `json` and `protobuf` post
+// the files to the HTTP receivers, and `grpc` calls the OTLP services over
+// the channel ⇒ ⇒ ⇒ — so the same dataset reaches the same server by
+// either road ⇒ ⇒ ⇒ ⇒.
 func Send(ctx context.Context, dir string, options SendOptions) (*SendResult, error) {
 	manifest, err := LoadManifest(dir)
 	if err != nil {
@@ -129,7 +143,7 @@ func Send(ctx context.Context, dir string, options SendOptions) (*SendResult, er
 	// protobuf ones ⇒ ⇒ ⇒ — and the manifest says which ones there are ⇒ ⇒
 	// ⇒ ⇒.
 	files := manifest.Files
-	if encoding == EncodingProtobuf {
+	if encoding == EncodingProtobuf || encoding == EncodingGRPC {
 		files = manifest.ProtoFiles
 		if len(files) == 0 {
 			return nil, fmt.Errorf("the dataset in %s has no protobuf files — make them with --format both", dir)
@@ -138,6 +152,21 @@ func Send(ctx context.Context, dir string, options SendOptions) (*SendResult, er
 	client := options.HTTP
 	if client == nil {
 		client = &http.Client{Timeout: 5 * time.Minute}
+	}
+	// ⇒ ⇒ **The gRPC channel is one, and it is shared** ⇒ ⇒ — a gRPC
+	// connection is safe for many calls at once ⇒ ⇒ ⇒ — so the files go out
+	// over one channel to the server's three services ⇒ ⇒ ⇒ ⇒.
+	conn := options.GRPC
+	if encoding == EncodingGRPC && conn == nil {
+		target, err := grpcTarget(options.BaseURL)
+		if err != nil {
+			return nil, err
+		}
+		conn, err = dialGRPC(target)
+		if err != nil {
+			return nil, fmt.Errorf("the gRPC channel to %s could not be made: %w", target, err)
+		}
+		defer conn.Close()
 	}
 
 	result := &SendResult{}
@@ -160,9 +189,19 @@ func Send(ctx context.Context, dir string, options SendOptions) (*SendResult, er
 				lock.Unlock()
 				continue
 			}
-			if err := post(ctx, client, options.BaseURL+target, options.Token, body, file.Kind, encoding); err != nil {
+			// ⇒ ⇒ **The transport is the encoding's** ⇒ ⇒ — gRPC calls the
+			// OTLP service of the signal, and HTTP posts the file to the
+			// signal's path ⇒ ⇒ ⇒ — so the bytes are the same and the way
+			// they travel is not ⇒ ⇒ ⇒ ⇒.
+			var sendErr error
+			if encoding == EncodingGRPC {
+				sendErr = grpcExport(ctx, conn, options.Token, file.Kind, body)
+			} else {
+				sendErr = post(ctx, client, options.BaseURL+target, options.Token, body, file.Kind, encoding)
+			}
+			if sendErr != nil {
 				lock.Lock()
-				result.Errors = append(result.Errors, fmt.Sprintf("%s: %v", file.Name, err))
+				result.Errors = append(result.Errors, fmt.Sprintf("%s: %v", file.Name, sendErr))
 				lock.Unlock()
 				continue
 			}

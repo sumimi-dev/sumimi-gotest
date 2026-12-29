@@ -2,8 +2,9 @@
 
 **What this is** — a synthetic set of OTLP logs, metrics and traces, made on
 demand, sent to a Sumimi instance, and read back. It is the test data for the
-telemetry path: `POST /v1/logs`, `POST /v1/metrics`, `POST /v1/traces`, and
-the reads `GET /api/otel/logs`, `GET /api/otel/metrics`,
+telemetry path: `POST /v1/logs`, `POST /v1/metrics`, `POST /v1/traces` — and
+the same three over gRPC, at the OTLP services' own addresses — and the reads
+`GET /api/otel/logs`, `GET /api/otel/metrics`,
 `GET /api/otel/resources`.
 
 **It is synthetic** — the corpus (`internal/corpus`) is encrypted and
@@ -40,6 +41,10 @@ go run ./cmd/sumimi-gotest otel send --dir dataset --signal all \
 # send the protobuf files, with the protobuf content type
 go run ./cmd/sumimi-gotest otel send --dir dataset --encoding protobuf \
     --url http://127.0.0.1:3000 --token TOKEN
+
+# send the protobuf files over gRPC
+go run ./cmd/sumimi-gotest otel send --dir dataset --encoding grpc \
+    --url http://127.0.0.1:3100 --token TOKEN
 ```
 
 `--signal` says what goes to the server: `logs`, `metrics`, `spans`, or
@@ -50,9 +55,9 @@ the traces were there ⇒ ⇒ ⇒ — and the spans go to `POST /v1/traces` ⇒ 
 `json`, `protobuf` or `both` ⇒ ⇒ ⇒ — and the default is `json`, the way it
 always was ⇒ ⇒ ⇒ ⇒.
 
-⇒ ⇒ **`--encoding` says which encoding is sent** ⇒ ⇒ — `json` or `protobuf`
-⇒ ⇒ ⇒ — and it decides the content type with it: `application/json` or
-`application/x-protobuf` ⇒ ⇒ ⇒ ⇒.
+⇒ ⇒ **`--encoding` says which encoding is sent** ⇒ ⇒ — `json`, `protobuf`
+or `grpc` ⇒ ⇒ ⇒ — and it decides the content type with it: `application/json`
+or `application/x-protobuf` ⇒ ⇒ ⇒ ⇒.
 
 `--token` is a bearer token — a session token or an API key; the server takes
 both. When it is not given, the tool logs in with `--user` and `--password`
@@ -373,6 +378,49 @@ not ⇒ ⇒ ⇒ ⇒.
 bytes, so a `.pb` file is much smaller than the limit it was cut for ⇒ ⇒ ⇒
 — and a protobuf-native batching would put more in each file ⇒ ⇒ ⇒ ⇒.
 
+## The three transports
+
+**The OTLP specification defines two** ⇒ ⇒ — HTTP and gRPC ⇒ ⇒ ⇒ — and the
+HTTP one has two encodings ⇒ ⇒ ⇒ ⇒. So the same dataset travels three ways:
+the JSON files over HTTP, the protobuf files over HTTP, and the protobuf
+files over gRPC ⇒ ⇒ ⇒ ⇒.
+
+⇒ ⇒ **The gRPC one is the official client** ⇒ ⇒ — the OTLP proto module's own
+generated service clients, `NewLogsServiceClient` and its two siblings ⇒ ⇒
+⇒ — and not a hand-written one ⇒ ⇒ ⇒ — so what the server's gRPC receivers
+are measured against is what an OpenTelemetry collector would send them ⇒ ⇒
+⇒ ⇒.
+
+⇒ ⇒ **The url flag stays the same** ⇒ ⇒ — `http://127.0.0.1:3100` ⇒ ⇒ ⇒ —
+and the host and port are taken from it, because a gRPC dial target is
+`host:port` with no scheme ⇒ ⇒ ⇒ ⇒.
+
+⇒ ⇒ **The channel is cleartext** ⇒ ⇒ — gRPC's own "insecure" credentials ⇒
+⇒ ⇒ — because the receivers speak HTTP/2 without TLS, the way a collector
+reaches a local agent ⇒ ⇒ ⇒ ⇒.
+
+⇒ ⇒ **The answer is checked like the HTTP one** ⇒ ⇒ — the standard's
+`ExportLogsServiceResponse` and its two siblings ⇒ ⇒ ⇒ — and a partial
+success with rejections in it is a failure, not a quiet success ⇒ ⇒ ⇒ ⇒.
+
+⇒ ⇒ **The token travels in the metadata** ⇒ ⇒ — the `authorization` header a
+gRPC call carries ⇒ ⇒ ⇒ — so a server that wants a bearer finds it where a
+gRPC client puts it ⇒ ⇒ ⇒ ⇒.
+
+### What the server answered
+
+Measured against the demo instance (`127.0.0.1:3100`, three services, three
+files — 86 log records, 180 metric points, 104 spans) ⇒ ⇒ — the three
+exports were accepted ⇒ ⇒ ⇒ — each one with the standard's empty answer and
+no rejections in it ⇒ ⇒ ⇒ ⇒. The records came back through the reads
+(`/api/otel/logs`, `/api/otel/metrics`, `/api/otel/spans`), so the gRPC
+path lands the same data the HTTP one does ⇒ ⇒ ⇒ ⇒.
+
+⇒ ⇒ **The test proves the path without a server** ⇒ ⇒ — a `grpc.Server` with
+the three official services on it, recording what it is given ⇒ ⇒ ⇒ — so
+the counts, the ids and the moments are checked, and not only that the call
+returned ⇒ ⇒ ⇒ ⇒.
+
 ## What it exercises on the server side
 
 - **The resource projection** — every pod carries `service.*`, `host.*`,
@@ -397,6 +445,9 @@ bytes, so a `.pb` file is much smaller than the limit it was cut for ⇒ ⇒ ⇒
 - **The traces receiver** — the spans go to `POST /v1/traces` as an OTLP
   traces request: hex ids, decimal moments, the kinds and the statuses, and a
   parent that is a span of the same trace.
+- **The gRPC receivers** — the same three signals, over the OTLP services,
+  with the official client — so the server's own gRPC path is exercised by
+  the standard's client, and not only by an HTTP post.
 - **The facts of a real collector** — the SDK's own attributes on every
   resource, the observed moment on every record, the exception event on
   every span that broke, the status message that says what went wrong, the
