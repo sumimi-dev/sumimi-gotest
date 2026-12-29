@@ -9,6 +9,11 @@ import (
 	"sort"
 	"strconv"
 	"time"
+
+	collectorlogsv1 "go.opentelemetry.io/proto/otlp/collector/logs/v1"
+	collectormetricsv1 "go.opentelemetry.io/proto/otlp/collector/metrics/v1"
+	collectortracev1 "go.opentelemetry.io/proto/otlp/collector/trace/v1"
+	"google.golang.org/protobuf/proto"
 )
 
 // DefaultMaxBytes: how big a file may be when nothing is said.
@@ -45,6 +50,13 @@ type Config struct {
 	// default ⇒ ⇒ ⇒ — so a file that is bigger is a file the server will
 	// not take ⇒ ⇒ ⇒ ⇒.
 	MaxBytes int
+	// The encoding the files are written in.
+	//
+	// **The JSON one is the default** ⇒ ⇒ — it is the encoding the server's
+	// parser reads today ⇒ ⇒ ⇒ — and the protobuf one is there to be
+	// measured against it, and to be a second opinion on the decoding ⇒ ⇒
+	// ⇒ ⇒.
+	Format string
 }
 
 // DefaultConfig: the dataset a run makes when nothing is said.
@@ -60,6 +72,7 @@ func DefaultConfig() Config {
 		End:      0,
 		Batch:    5000,
 		MaxBytes: DefaultMaxBytes,
+		Format:   FormatJSON,
 	}
 }
 
@@ -87,6 +100,9 @@ func (c Config) withDefaults() Config {
 	if c.End == 0 {
 		c.End = time.Now().UnixNano()
 	}
+	if c.Format == "" {
+		c.Format = defaults.Format
+	}
 	return c
 }
 
@@ -98,6 +114,16 @@ type Dataset struct {
 	Metrics []ExportMetricsRequest
 	// The span batches, in order.
 	Spans []ExportSpansRequest
+	// **The same batches in the official protobuf shapes** ⇒ ⇒ — made from
+	// the memory above, not from the files it wrote ⇒ ⇒ ⇒ — so the two
+	// encodings say the same thing ⇒ ⇒ ⇒ ⇒.
+	ProtoLogs []*collectorlogsv1.ExportLogsServiceRequest
+	// The metric batches, in the protobuf's shapes.
+	ProtoMetrics []*collectormetricsv1.ExportMetricsServiceRequest
+	// The span batches, in the protobuf's shapes.
+	ProtoSpans []*collectortracev1.ExportTraceServiceRequest
+	// The encoding the files are written in.
+	Format string
 	// The manifest.
 	Manifest Manifest
 }
@@ -135,6 +161,19 @@ func Generate(config Config) (*Dataset, error) {
 		Logs:    batchLogs(groups, services, config.Batch, config.MaxBytes),
 		Metrics: batchMetrics(services, metrics, config.Batch, config.MaxBytes),
 		Spans:   batchSpans(spanGroups, services, config.Batch, config.MaxBytes),
+		Format:  config.Format,
+	}
+	// ⇒ ⇒ **The protobuf shapes are made from the same memory** ⇒ ⇒ — the
+	// records are held once, and each encoding is a shape of them ⇒ ⇒ ⇒ —
+	// so the two encodings cannot say different things ⇒ ⇒ ⇒ ⇒.
+	for _, batch := range dataset.Logs {
+		dataset.ProtoLogs = append(dataset.ProtoLogs, protoLogs(batch))
+	}
+	for _, batch := range dataset.Metrics {
+		dataset.ProtoMetrics = append(dataset.ProtoMetrics, protoMetrics(batch))
+	}
+	for _, batch := range dataset.Spans {
+		dataset.ProtoSpans = append(dataset.ProtoSpans, protoSpans(batch))
 	}
 	dataset.Manifest = manifestOf(dataset, config, services, requests, groups, burst)
 	return dataset, nil
@@ -164,26 +203,49 @@ func burstWindow(config Config, services []serviceTemplate) Burst {
 // **The names are the kind and a counter** ⇒ ⇒ — `logs-000.json`,
 // `metrics-001.json` ⇒ ⇒ ⇒ — so the sender knows what to do with a file
 // without opening it ⇒ ⇒ ⇒ ⇒.
+//
+// ⇒ ⇒ **The protobuf files have their own suffix** ⇒ ⇒ — `logs-000.pb` ⇒ ⇒
+// ⇒ — so both encodings can sit in one directory, and the sender knows which
+// is which without asking ⇒ ⇒ ⇒ ⇒.
 func (d *Dataset) Write(dir string) error {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
-	for index, batch := range d.Logs {
-		name := fmt.Sprintf("logs-%03d.json", index)
-		if err := writeJSON(filepath.Join(dir, name), batch); err != nil {
-			return err
+	if d.writesJSON() {
+		for index, batch := range d.Logs {
+			name := fmt.Sprintf("logs-%03d.json", index)
+			if err := writeJSON(filepath.Join(dir, name), batch); err != nil {
+				return err
+			}
+		}
+		for index, batch := range d.Metrics {
+			name := fmt.Sprintf("metrics-%03d.json", index)
+			if err := writeJSON(filepath.Join(dir, name), batch); err != nil {
+				return err
+			}
+		}
+		for index, batch := range d.Spans {
+			name := fmt.Sprintf("spans-%03d.json", index)
+			if err := writeJSON(filepath.Join(dir, name), batch); err != nil {
+				return err
+			}
 		}
 	}
-	for index, batch := range d.Metrics {
-		name := fmt.Sprintf("metrics-%03d.json", index)
-		if err := writeJSON(filepath.Join(dir, name), batch); err != nil {
-			return err
+	if d.writesProtobuf() {
+		for index, batch := range d.ProtoLogs {
+			if err := writeProto(filepath.Join(dir, protoFileName(SignalLogs, index)), batch); err != nil {
+				return err
+			}
 		}
-	}
-	for index, batch := range d.Spans {
-		name := fmt.Sprintf("spans-%03d.json", index)
-		if err := writeJSON(filepath.Join(dir, name), batch); err != nil {
-			return err
+		for index, batch := range d.ProtoMetrics {
+			if err := writeProto(filepath.Join(dir, protoFileName(SignalMetrics, index)), batch); err != nil {
+				return err
+			}
+		}
+		for index, batch := range d.ProtoSpans {
+			if err := writeProto(filepath.Join(dir, protoFileName(SignalSpans, index)), batch); err != nil {
+				return err
+			}
 		}
 	}
 	encoded, err := json.MarshalIndent(d.Manifest, "", "  ")
@@ -191,6 +253,33 @@ func (d *Dataset) Write(dir string) error {
 		return err
 	}
 	return os.WriteFile(filepath.Join(dir, "manifest.json"), append(encoded, '\n'), 0o644)
+}
+
+// writesJSON: **whether the JSON files are written**.
+//
+// ⇒ ⇒ **The format is one of three words** ⇒ ⇒ — `json`, `protobuf` or
+// `both` ⇒ ⇒ ⇒ — and the default is the JSON one, the way it always was ⇒
+// ⇒ ⇒ ⇒.
+func (d *Dataset) writesJSON() bool {
+	return d.Format == FormatJSON || d.Format == FormatBoth
+}
+
+// writesProtobuf: **whether the protobuf files are written**.
+func (d *Dataset) writesProtobuf() bool {
+	return d.Format == FormatProtobuf || d.Format == FormatBoth
+}
+
+// writeProto: **one protobuf file**.
+//
+// ⇒ ⇒ **The bytes are the official encoder's** ⇒ ⇒ — `proto.Marshal` on the
+// generated structs ⇒ ⇒ ⇒ — so the file is what a collector would post ⇒ ⇒
+// ⇒ ⇒.
+func writeProto(path string, message proto.Message) error {
+	encoded, err := proto.Marshal(message)
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(path, encoded, 0o644)
 }
 
 // writeJSON: one file, compacted.
@@ -203,6 +292,12 @@ func writeJSON(path string, value any) error {
 		return err
 	}
 	return os.WriteFile(path, encoded, 0o644)
+}
+
+// padIndex: **the counter of a file's name** — three digits, so the names
+// sort in the order they were made ⇒ ⇒ ⇒.
+func padIndex(index int) string {
+	return fmt.Sprintf("%03d", index)
 }
 
 // batchLogs: the records of every pod, cut into files.
@@ -223,7 +318,8 @@ func batchLogs(groups []logGroup, services []serviceTemplate, batch, maxBytes in
 		scope := scopeOf(group.service)
 		for _, chunk := range chunksOfRecords(group.records, batch, maxBytes) {
 			entry := ResourceLogs{
-				Resource: resource,
+				Resource:  resource,
+				SchemaURL: schemaURLOf(resource),
 				ScopeLogs: []ScopeLogs{{
 					Scope:      scope,
 					LogRecords: chunk,
@@ -263,7 +359,8 @@ func batchSpans(groups []spanGroup, services []serviceTemplate, batch, maxBytes 
 		scope := scopeOf(group.service)
 		for _, chunk := range chunksOfSpans(group.spans, batch, maxBytes) {
 			entry := ResourceSpans{
-				Resource: resource,
+				Resource:  resource,
+				SchemaURL: schemaURLOf(resource),
 				ScopeSpans: []ScopeSpans{{
 					Scope: scope,
 					Spans: chunk,
@@ -305,7 +402,8 @@ func batchMetrics(services []serviceTemplate, metrics [][]Metric, batch, maxByte
 		resource := resourceOf(service, pod{})
 		for _, metric := range metrics[index] {
 			entry := ResourceMetrics{
-				Resource: resource,
+				Resource:  resource,
+				SchemaURL: schemaURLOf(resource),
 				ScopeMetrics: []ScopeMetrics{{
 					Scope:   scopeOf(service.name),
 					Metrics: []Metric{metric},
@@ -526,7 +624,7 @@ func scopeOf(service string) *Scope {
 // manifestOf: what the dataset says about itself.
 func manifestOf(dataset *Dataset, config Config, services []serviceTemplate, requests []request, groups []logGroup, burst Burst) Manifest {
 	manifest := Manifest{
-		Version: 3,
+		Version: 4,
 		Params: Params{
 			Seed:        config.Seed,
 			Services:    config.Services,
@@ -535,6 +633,7 @@ func manifestOf(dataset *Dataset, config Config, services []serviceTemplate, req
 			EndUnixNano: config.End,
 			Batch:       config.Batch,
 			MaxBytes:    config.MaxBytes,
+			Format:      config.Format,
 		},
 		Burst: burst,
 		Graph: graphOf(services),
@@ -611,6 +710,7 @@ func manifestOf(dataset *Dataset, config Config, services []serviceTemplate, req
 			Name:    fmt.Sprintf("logs-%03d.json", index),
 			Kind:    "logs",
 			Records: count,
+			Bytes:   jsonBytesOf(batch),
 		})
 		manifest.Totals.LogRecords += count
 	}
@@ -627,6 +727,7 @@ func manifestOf(dataset *Dataset, config Config, services []serviceTemplate, req
 			Name:   fmt.Sprintf("metrics-%03d.json", index),
 			Kind:   "metrics",
 			Points: count,
+			Bytes:  jsonBytesOf(batch),
 		})
 		manifest.Totals.MetricPoints += count
 	}
@@ -641,11 +742,88 @@ func manifestOf(dataset *Dataset, config Config, services []serviceTemplate, req
 			Name:  fmt.Sprintf("spans-%03d.json", index),
 			Kind:  "spans",
 			Spans: count,
+			Bytes: jsonBytesOf(batch),
 		})
 		manifest.Totals.Spans += count
 	}
 	manifest.Totals.Files = len(manifest.Files)
+
+	// ⇒ ⇒ **The protobuf files are listed when they are written** ⇒ ⇒ — the
+	// sender reads the list and knows what to send ⇒ ⇒ ⇒ — and their counts
+	// are the counts of the same records ⇒ ⇒ ⇒ ⇒.
+	if dataset.writesProtobuf() {
+		for index, batch := range dataset.ProtoLogs {
+			manifest.ProtoFiles = append(manifest.ProtoFiles, File{
+				Name:    protoFileName(SignalLogs, index),
+				Kind:    "logs",
+				Records: protoLogCount(batch),
+				Bytes:   protoBytesOf(batch),
+			})
+		}
+		for index, batch := range dataset.ProtoMetrics {
+			manifest.ProtoFiles = append(manifest.ProtoFiles, File{
+				Name:   protoFileName(SignalMetrics, index),
+				Kind:   "metrics",
+				Points: protoMetricPointCount(batch),
+				Bytes:  protoBytesOf(batch),
+			})
+		}
+		for index, batch := range dataset.ProtoSpans {
+			manifest.ProtoFiles = append(manifest.ProtoFiles, File{
+				Name:  protoFileName(SignalSpans, index),
+				Kind:  "spans",
+				Spans: protoSpanCount(batch),
+				Bytes: protoBytesOf(batch),
+			})
+		}
+	}
+
+	// ⇒ ⇒ **The bytes of both encodings are in the manifest** ⇒ ⇒ — the
+	// comparison is the whole reason the protobuf files exist, so it has to
+	// be in the dataset's own account of itself ⇒ ⇒ ⇒ ⇒.
+	manifest.Bytes = bytesOf(dataset)
 	return manifest
+}
+
+// bytesOf: **how big the dataset is, in each encoding**.
+//
+// ⇒ ⇒ **Both encodings are measured, always** ⇒ ⇒ — the JSON files are the
+// ones the server reads and the protobuf ones are the ones to compare them
+// with ⇒ ⇒ ⇒ — so the manifest carries the comparison even when only one of
+// the two was written out ⇒ ⇒ ⇒ ⇒.
+func bytesOf(dataset *Dataset) Bytes {
+	out := Bytes{}
+	for _, batch := range dataset.Logs {
+		out.JSON.Logs += jsonBytesOf(batch)
+	}
+	for _, batch := range dataset.Metrics {
+		out.JSON.Metrics += jsonBytesOf(batch)
+	}
+	for _, batch := range dataset.Spans {
+		out.JSON.Spans += jsonBytesOf(batch)
+	}
+	out.JSON.Total = out.JSON.Logs + out.JSON.Metrics + out.JSON.Spans
+	for _, batch := range dataset.ProtoLogs {
+		out.Protobuf.Logs += protoBytesOf(batch)
+	}
+	for _, batch := range dataset.ProtoMetrics {
+		out.Protobuf.Metrics += protoBytesOf(batch)
+	}
+	for _, batch := range dataset.ProtoSpans {
+		out.Protobuf.Spans += protoBytesOf(batch)
+	}
+	out.Protobuf.Total = out.Protobuf.Logs + out.Protobuf.Metrics + out.Protobuf.Spans
+	return out
+}
+
+// jsonBytesOf: **how many bytes the JSON encoding of a batch takes** — the
+// same number the file will have ⇒ ⇒ ⇒.
+func jsonBytesOf(value any) int64 {
+	encoded, err := json.Marshal(value)
+	if err != nil {
+		return 0
+	}
+	return int64(len(encoded))
 }
 
 // graphOf: the call graph of the dataset — who calls whom, and how often.

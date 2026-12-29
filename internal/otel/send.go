@@ -11,6 +11,11 @@ import (
 	"path/filepath"
 	"sync"
 	"time"
+
+	collectorlogsv1 "go.opentelemetry.io/proto/otlp/collector/logs/v1"
+	collectormetricsv1 "go.opentelemetry.io/proto/otlp/collector/metrics/v1"
+	collectortracev1 "go.opentelemetry.io/proto/otlp/collector/trace/v1"
+	"google.golang.org/protobuf/proto"
 )
 
 // The paths of the telemetry.
@@ -40,6 +45,16 @@ const (
 	SignalSpans   = "spans"
 )
 
+// The encodings a run can send.
+//
+// ⇒ ⇒ **The JSON one is the default** ⇒ ⇒ — it is the encoding the server's
+// parser reads today ⇒ ⇒ ⇒ — and the protobuf one is the official one, with
+// its own content type ⇒ ⇒ ⇒ ⇒.
+const (
+	EncodingJSON     = "json"
+	EncodingProtobuf = "protobuf"
+)
+
 // DefaultSignals: **what a run sends when nothing is said** ⇒ ⇒ — the logs
 // and the metrics, the way it always was ⇒ ⇒ ⇒ — because the traces receiver
 // is newer than the tool ⇒ ⇒ ⇒ ⇒.
@@ -58,6 +73,12 @@ type SendOptions struct {
 	// The signals to send — `logs`, `metrics`, `spans`. Empty means the
 	// default: the logs and the metrics.
 	Signals []string
+	// The encoding to send — `json` or `protobuf`. Empty means the JSON
+	// one.
+	//
+	// ⇒ ⇒ **The encoding says which files are sent** ⇒ ⇒ — the JSON files
+	// or the protobuf ones ⇒ ⇒ ⇒ — and the content type with them ⇒ ⇒ ⇒ ⇒.
+	Encoding string
 	// The client to send with. Nil means a fresh one.
 	HTTP *http.Client
 }
@@ -100,6 +121,20 @@ func Send(ctx context.Context, dir string, options SendOptions) (*SendResult, er
 	if len(signals) == 0 {
 		signals = DefaultSignals()
 	}
+	encoding := options.Encoding
+	if encoding == "" {
+		encoding = EncodingJSON
+	}
+	// ⇒ ⇒ **The encoding says which files go** ⇒ ⇒ — the JSON files or the
+	// protobuf ones ⇒ ⇒ ⇒ — and the manifest says which ones there are ⇒ ⇒
+	// ⇒ ⇒.
+	files := manifest.Files
+	if encoding == EncodingProtobuf {
+		files = manifest.ProtoFiles
+		if len(files) == 0 {
+			return nil, fmt.Errorf("the dataset in %s has no protobuf files — make them with --format both", dir)
+		}
+	}
 	client := options.HTTP
 	if client == nil {
 		client = &http.Client{Timeout: 5 * time.Minute}
@@ -125,7 +160,7 @@ func Send(ctx context.Context, dir string, options SendOptions) (*SendResult, er
 				lock.Unlock()
 				continue
 			}
-			if err := post(ctx, client, options.BaseURL+target, options.Token, body); err != nil {
+			if err := post(ctx, client, options.BaseURL+target, options.Token, body, file.Kind, encoding); err != nil {
 				lock.Lock()
 				result.Errors = append(result.Errors, fmt.Sprintf("%s: %v", file.Name, err))
 				lock.Unlock()
@@ -145,7 +180,7 @@ func Send(ctx context.Context, dir string, options SendOptions) (*SendResult, er
 		go worker()
 	}
 	started := time.Now()
-	for _, file := range manifest.Files {
+	for _, file := range files {
 		queue <- file
 	}
 	close(queue)
@@ -188,15 +223,23 @@ func targetOf(kind string, signals []string) (string, bool) {
 
 // post: one file to the server.
 //
+// **The content type is the encoding's own** ⇒ ⇒ — `application/json` for
+// the JSON encoding and `application/x-protobuf` for the protobuf one ⇒ ⇒ ⇒
+// — because that is what the receiver looks at ⇒ ⇒ ⇒ ⇒.
+//
 // **The answer has to be the standard's** ⇒ ⇒ — an empty `partialSuccess`
 // ⇒ ⇒ ⇒ — so a payload that was only half taken is a failure here, not a
 // number that looks fine ⇒ ⇒ ⇒ ⇒.
-func post(ctx context.Context, client *http.Client, url, token string, body []byte) error {
+func post(ctx context.Context, client *http.Client, url, token string, body []byte, kind, encoding string) error {
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
 	if err != nil {
 		return err
 	}
-	request.Header.Set("Content-Type", "application/json")
+	contentType := ContentTypeJSON
+	if encoding == EncodingProtobuf {
+		contentType = ContentTypeProtobuf
+	}
+	request.Header.Set("Content-Type", contentType)
 	if token != "" {
 		request.Header.Set("Authorization", "Bearer "+token)
 	}
@@ -212,12 +255,55 @@ func post(ctx context.Context, client *http.Client, url, token string, body []by
 	if response.StatusCode != http.StatusOK {
 		return fmt.Errorf("the server refused it: %d %s", response.StatusCode, answer)
 	}
+	if encoding == EncodingProtobuf {
+		return checkProtoAnswer(kind, answer)
+	}
 	var parsed map[string]json.RawMessage
 	if err := json.Unmarshal(answer, &parsed); err != nil {
 		return fmt.Errorf("the answer is not JSON: %w", err)
 	}
 	if _, ok := parsed["partialSuccess"]; !ok {
 		return fmt.Errorf("the answer is not the standard's: %s", answer)
+	}
+	return nil
+}
+
+// checkProtoAnswer: **the answer of a protobuf request is a protobuf** ⇒ ⇒
+// — the standard's own response message ⇒ ⇒ ⇒ — and a payload that was only
+// half taken says so in its partial success ⇒ ⇒ ⇒ ⇒.
+//
+// ⇒ ⇒ **An empty answer is an answer** ⇒ ⇒ — a receiver that says nothing
+// took the whole thing ⇒ ⇒ ⇒ — and a partial success with rejections in it
+// is a failure here ⇒ ⇒ ⇒ ⇒.
+func checkProtoAnswer(kind string, answer []byte) error {
+	if len(answer) == 0 {
+		return nil
+	}
+	rejected := int64(0)
+	switch kind {
+	case SignalLogs:
+		var response collectorlogsv1.ExportLogsServiceResponse
+		if err := proto.Unmarshal(answer, &response); err != nil {
+			return fmt.Errorf("the answer is not an OTLP logs response: %w", err)
+		}
+		rejected = int64(response.GetPartialSuccess().GetRejectedLogRecords())
+	case SignalMetrics:
+		var response collectormetricsv1.ExportMetricsServiceResponse
+		if err := proto.Unmarshal(answer, &response); err != nil {
+			return fmt.Errorf("the answer is not an OTLP metrics response: %w", err)
+		}
+		rejected = int64(response.GetPartialSuccess().GetRejectedDataPoints())
+	case SignalSpans:
+		var response collectortracev1.ExportTraceServiceResponse
+		if err := proto.Unmarshal(answer, &response); err != nil {
+			return fmt.Errorf("the answer is not an OTLP traces response: %w", err)
+		}
+		rejected = int64(response.GetPartialSuccess().GetRejectedSpans())
+	default:
+		return nil
+	}
+	if rejected > 0 {
+		return fmt.Errorf("the server refused %d of them", rejected)
 	}
 	return nil
 }

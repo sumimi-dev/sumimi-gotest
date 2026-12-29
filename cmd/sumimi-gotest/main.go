@@ -447,6 +447,7 @@ func otelGenCommand(arguments []string) {
 	end := flags.Int64("end", 0, "the end of the range, in nanoseconds since the epoch (0: now)")
 	batch := flags.Int("batch", otel.DefaultConfig().Batch, "how many records go into one file")
 	maxBytes := flags.Int("max-bytes", otel.DefaultConfig().MaxBytes, "how many bytes one file may take")
+	format := flags.String("format", otel.FormatJSON, "the encoding: json, protobuf or both")
 	_ = flags.Parse(arguments)
 
 	dataset, err := otel.Generate(otel.Config{
@@ -457,6 +458,7 @@ func otelGenCommand(arguments []string) {
 		End:      *end,
 		Batch:    *batch,
 		MaxBytes: *maxBytes,
+		Format:   *format,
 	})
 	if err != nil {
 		fail("the dataset could not be made: %v", err)
@@ -482,6 +484,15 @@ func otelGenCommand(arguments []string) {
 	fmt.Printf("the burst:      %s, %s → %s\n", dataset.Manifest.Burst.Service,
 		time.Unix(0, dataset.Manifest.Burst.StartUnixNano).UTC().Format(time.RFC3339),
 		time.Unix(0, dataset.Manifest.Burst.EndUnixNano).UTC().Format(time.RFC3339))
+	// ⇒ ⇒ **The bytes of both encodings are said out loud** ⇒ ⇒ — the
+	// comparison is the point of the protobuf files ⇒ ⇒ ⇒ — and the manifest
+	// carries the same numbers for a test to read ⇒ ⇒ ⇒ ⇒.
+	fmt.Printf("the json:       %s bytes\n", group(dataset.Manifest.Bytes.JSON.Total))
+	fmt.Printf("the protobuf:   %s bytes\n", group(dataset.Manifest.Bytes.Protobuf.Total))
+	if dataset.Manifest.Bytes.JSON.Total > 0 {
+		fmt.Printf("the ratio:      %.3f\n",
+			float64(dataset.Manifest.Bytes.Protobuf.Total)/float64(dataset.Manifest.Bytes.JSON.Total))
+	}
 }
 
 // otelSendCommand: send the dataset to a server.
@@ -492,6 +503,7 @@ func otelSendCommand(arguments []string) {
 	token := flags.String("token", os.Getenv("SUMIMI_API_TOKEN"), "the bearer token (the environment is the better way)")
 	concurrency := flags.Int("concurrency", 4, "how many files are in flight at once")
 	signal := flags.String("signal", "logs,metrics", "what to send: logs, metrics, spans, or all")
+	encoding := flags.String("encoding", otel.EncodingJSON, "the encoding: json or protobuf")
 	user := flags.String("user", "admin", "the user to log in with, when there is no token")
 	password := flags.String("password", os.Getenv("SUMIMI_ADMIN_PASSWORD"), "the password, when there is no token")
 	_ = flags.Parse(arguments)
@@ -506,6 +518,7 @@ func otelSendCommand(arguments []string) {
 		Token:       bearer,
 		Concurrency: *concurrency,
 		Signals:     otelSignals(*signal),
+		Encoding:    *encoding,
 	})
 	if err != nil {
 		fail("the dataset could not be sent: %v", err)
@@ -521,6 +534,7 @@ func otelBenchCommand(arguments []string) {
 	token := flags.String("token", os.Getenv("SUMIMI_API_TOKEN"), "the bearer token (the environment is the better way)")
 	concurrency := flags.Int("concurrency", 4, "how many files are in flight at once")
 	signal := flags.String("signal", "logs,metrics", "what to send: logs, metrics, spans, or all")
+	encoding := flags.String("encoding", otel.EncodingJSON, "the encoding: json or protobuf")
 	limit := flags.Int("limit", 1000, "how many rows a read asks for")
 	user := flags.String("user", "admin", "the user to log in with, when there is no token")
 	password := flags.String("password", os.Getenv("SUMIMI_ADMIN_PASSWORD"), "the password, when there is no token")
@@ -537,6 +551,7 @@ func otelBenchCommand(arguments []string) {
 		Token:       bearer,
 		Concurrency: *concurrency,
 		Signals:     signals,
+		Encoding:    *encoding,
 	})
 	if err != nil {
 		fail("the dataset could not be sent: %v", err)

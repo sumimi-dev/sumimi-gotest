@@ -20,6 +20,11 @@ go run ./cmd/sumimi-gotest otel gen --out dataset \
     --seed 20260101 --services 6 --requests 4000 --minutes 60 \
     --end 1794000000000000000 --batch 5000 --max-bytes 1500000
 
+# make it in both encodings
+go run ./cmd/sumimi-gotest otel gen --out dataset --format both \
+    --seed 20260101 --services 6 --requests 4000 --minutes 60 \
+    --end 1794000000000000000 --batch 5000 --max-bytes 1500000
+
 # send it
 go run ./cmd/sumimi-gotest otel send --dir dataset \
     --url http://127.0.0.1:3000 --token TOKEN --concurrency 4
@@ -31,11 +36,23 @@ go run ./cmd/sumimi-gotest otel bench --dir dataset \
 # send the spans too
 go run ./cmd/sumimi-gotest otel send --dir dataset --signal all \
     --url http://127.0.0.1:3000 --token TOKEN
+
+# send the protobuf files, with the protobuf content type
+go run ./cmd/sumimi-gotest otel send --dir dataset --encoding protobuf \
+    --url http://127.0.0.1:3000 --token TOKEN
 ```
 
 `--signal` says what goes to the server: `logs`, `metrics`, `spans`, or
 `all` ⇒ ⇒ — the default is the logs and the metrics, the way it was before
 the traces were there ⇒ ⇒ ⇒ — and the spans go to `POST /v1/traces` ⇒ ⇒ ⇒ ⇒.
+
+⇒ ⇒ **`--format` says which encoding the files are written in** ⇒ ⇒ —
+`json`, `protobuf` or `both` ⇒ ⇒ ⇒ — and the default is `json`, the way it
+always was ⇒ ⇒ ⇒ ⇒.
+
+⇒ ⇒ **`--encoding` says which encoding is sent** ⇒ ⇒ — `json` or `protobuf`
+⇒ ⇒ ⇒ — and it decides the content type with it: `application/json` or
+`application/x-protobuf` ⇒ ⇒ ⇒ ⇒.
 
 `--token` is a bearer token — a session token or an API key; the server takes
 both. When it is not given, the tool logs in with `--user` and `--password`
@@ -201,6 +218,9 @@ the internal ones ⇒ ⇒ ⇒ — and the ids are the same bytes in both files �
 | `logs-NNN.json` | an OTLP logs request — `resourceLogs` → `scopeLogs` → `logRecords` |
 | `metrics-NNN.json` | an OTLP metrics request — `resourceMetrics` → `scopeMetrics` → `metrics` |
 | `spans-NNN.json` | an OTLP traces request — `resourceSpans` → `scopeSpans` → `spans` |
+| `logs-NNN.pb` | the same logs, in the official protobuf encoding |
+| `metrics-NNN.pb` | the same metrics, in the official protobuf encoding |
+| `spans-NNN.pb` | the same spans, in the official protobuf encoding |
 | `manifest.json` | the counts per file and in total, the parameters, the traces, the spans, the call graph and the error burst's window |
 
 The manifest is what makes the dataset assertable: a test reads the counts
@@ -226,6 +246,53 @@ resource, in another batch) ⇒ ⇒ ⇒ ⇒ ⇒ ⇒ ⇒ ⇒ ⇒** ⇒ ⇒ ⇒ �
 
 ⇒ ⇒ ⇒ **⇒ ⇒ ⇒ A bigger dataset means a bigger `--max-bytes` and a server
 with `SUMIMI_MAX_BODY_BYTES` to match** ⇒ ⇒ ⇒ ⇒ ⇒ ⇒ ⇒ ⇒ ⇒ ⇒ ⇒ ⇒ ⇒ ⇒ ⇒.
+
+## The two encodings
+
+**The same data, in the OTLP JSON encoding and in the OTLP protobuf
+encoding** ⇒ ⇒ — the JSON files are the ones the server's parser reads today
+⇒ ⇒ ⇒ — and the protobuf files are the official ones, written with the
+OpenTelemetry proto module's own generated code ⇒ ⇒ ⇒ ⇒.
+
+⇒ ⇒ **The two encodings are made from the same memory** ⇒ ⇒ — the dataset
+holds its records once, and each encoding is a shape of that one ⇒ ⇒ ⇒ — so
+they cannot drift apart ⇒ ⇒ ⇒ ⇒.
+
+⇒ ⇒ **The ids are the one thing that changes shape** ⇒ ⇒ — the JSON
+encoding writes a trace id as text and the protobuf writes it as bytes ⇒ ⇒
+⇒ — so the ids are decoded on the way in ⇒ ⇒ ⇒ ⇒:
+the logs spell them in base64 (the server's own spelling), the spans in hex,
+and the protobuf takes the bytes both of them mean ⇒ ⇒ ⇒ ⇒.
+
+⇒ ⇒ **The moments change shape too** ⇒ ⇒ — a nanosecond is a decimal string
+in the JSON encoding and a `fixed64` in the protobuf ⇒ ⇒ ⇒ — so the text is
+read on the way in ⇒ ⇒ ⇒ ⇒.
+
+### How much smaller the protobuf is
+
+**Measured on the demo instance's parameters** ⇒ ⇒ — `--services 8
+--requests 30000 --minutes 1440 --end 1794000000000000000 --seed 20260101
+--batch 5000 --max-bytes 1500000` ⇒ ⇒ ⇒ — with `--format both` ⇒ ⇒ ⇒:
+
+| signal | JSON | protobuf | the protobuf is |
+| --- | --- | --- | --- |
+| the logs | 87 095 230 B | 40 578 924 B | 46.6 % of it |
+| the metrics | 13 426 352 B | 6 638 769 B | 49.5 % of it |
+| the spans | 151 978 855 B | 64 571 049 B | 42.5 % of it |
+| **all of it** | **252 500 437 B** | **111 788 742 B** | **44.3 % of it** |
+
+⇒ ⇒ **The spans win the most** ⇒ ⇒ — they are the signal with the most text
+in it, and the text is what the protobuf packs away ⇒ ⇒ ⇒.
+
+⇒ ⇒ **The manifest carries the numbers** ⇒ ⇒ — `bytes.json` and
+`bytes.protobuf`, per signal and in total ⇒ ⇒ ⇒ — so a test reads the
+comparison instead of measuring the files itself ⇒ ⇒ ⇒ ⇒. The bytes are
+measured in both encodings whether the protobuf files were written out or
+not ⇒ ⇒ ⇒ ⇒.
+
+⇒ ⇒ **The files are cut the same way** ⇒ ⇒ — the batching counts the JSON
+bytes, so a `.pb` file is much smaller than the limit it was cut for ⇒ ⇒ ⇒
+— and a protobuf-native batching would put more in each file ⇒ ⇒ ⇒ ⇒.
 
 ## What it exercises on the server side
 

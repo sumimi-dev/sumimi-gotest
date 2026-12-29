@@ -92,6 +92,10 @@ type ScopeLogs struct {
 type ResourceLogs struct {
 	Resource  *Resource   `json:"resource,omitempty"`
 	ScopeLogs []ScopeLogs `json:"scopeLogs,omitempty"`
+	// **The schema of the resource's attributes** ⇒ ⇒ — the standard keeps
+	// it here, on the group ⇒ ⇒ (the resource itself has no such field)
+	// ⇒ ⇒ ⇒ ⇒ ⇒ **⇒ ⇒ ⇒ ⇒ ⇒ ⇒** ⇒ ⇒ ⇒ ⇒ ⇒ ⇒ ⇒.
+	SchemaURL string `json:"schemaUrl,omitempty"`
 }
 
 // ExportLogsRequest: the OTLP logs request.
@@ -138,6 +142,9 @@ type ScopeSpans struct {
 type ResourceSpans struct {
 	Resource   *Resource    `json:"resource,omitempty"`
 	ScopeSpans []ScopeSpans `json:"scopeSpans,omitempty"`
+	// **The schema of the resource's attributes** ⇒ ⇒ — the standard keeps
+	// it here, on the group ⇒ ⇒ ⇒.
+	SchemaURL string `json:"schemaUrl,omitempty"`
 }
 
 // ExportSpansRequest: the OTLP traces request.
@@ -266,6 +273,9 @@ type ScopeMetrics struct {
 type ResourceMetrics struct {
 	Resource     *Resource      `json:"resource,omitempty"`
 	ScopeMetrics []ScopeMetrics `json:"scopeMetrics,omitempty"`
+	// **The schema of the resource's attributes** ⇒ ⇒ — the standard keeps
+	// it here, on the group ⇒ ⇒ ⇒.
+	SchemaURL string `json:"schemaUrl,omitempty"`
 }
 
 // ExportMetricsRequest: the OTLP metrics request.
@@ -336,12 +346,38 @@ type Manifest struct {
 	Burst Burst `json:"burst"`
 	// The files, in the order they were written.
 	Files []File `json:"files"`
+	// The protobuf files — **there only when they were written** ⇒ ⇒ — the
+	// sender reads this list and sends what is in it ⇒ ⇒ ⇒.
+	ProtoFiles []File `json:"protoFiles,omitempty"`
 	// The totals.
 	Totals Totals `json:"totals"`
 	// The traces — how many there are and how long they are.
 	Traces Traces `json:"traces"`
 	// The call graph — what calls what, and how often.
 	Graph []Edge `json:"graph"`
+	// The bytes of both encodings — **the comparison is here** ⇒ ⇒ — so a
+	// test reads the numbers instead of measuring the files itself ⇒ ⇒ ⇒.
+	Bytes Bytes `json:"bytes"`
+}
+
+// Bytes: how big the dataset is, in each encoding.
+type Bytes struct {
+	// The JSON encoding — the one the server's parser reads.
+	JSON BytesPerSignal `json:"json"`
+	// The protobuf encoding — the official one.
+	Protobuf BytesPerSignal `json:"protobuf"`
+}
+
+// BytesPerSignal: the bytes of one encoding, per signal.
+type BytesPerSignal struct {
+	// The logs.
+	Logs int64 `json:"logs"`
+	// The metrics.
+	Metrics int64 `json:"metrics"`
+	// The spans.
+	Spans int64 `json:"spans"`
+	// All three together.
+	Total int64 `json:"total"`
 }
 
 // Params: the knobs the dataset was made with.
@@ -353,6 +389,8 @@ type Params struct {
 	EndUnixNano int64  `json:"endUnixNano"`
 	Batch       int    `json:"batch"`
 	MaxBytes    int    `json:"maxBytes"`
+	// The encoding the files were written in.
+	Format string `json:"format"`
 }
 
 // Burst: the error burst — the window, and the service it happened in.
@@ -374,6 +412,8 @@ type File struct {
 	Points int `json:"points,omitempty"`
 	// How many spans it has.
 	Spans int `json:"spans,omitempty"`
+	// How many bytes it takes on the disk.
+	Bytes int64 `json:"bytes,omitempty"`
 }
 
 // Totals: the whole dataset in a few numbers.

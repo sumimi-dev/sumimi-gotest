@@ -112,7 +112,14 @@ func histogramPoint(values []float64, at int64) HistogramPoint {
 	sum := 0.0
 	minimum := 0.0
 	maximum := 0.0
+	// **Every bucket starts at zero** ⇒ ⇒ — a bucket that no value fell in
+	// is still a bucket, and it says "0" ⇒ ⇒ (an empty string is not a
+	// number, and the reader has to guess what it means) ⇒ ⇒ ⇒ ⇒ ⇒ **⇒ ⇒
+	// ⇒ ⇒ ⇒** ⇒ ⇒ ⇒ ⇒ ⇒ ⇒ ⇒.
 	buckets := make([]string, len(latencyBounds)+1)
+	for i := range buckets {
+		buckets[i] = "0"
+	}
 	if len(values) > 0 {
 		sum = values[0]
 		minimum = values[0]
