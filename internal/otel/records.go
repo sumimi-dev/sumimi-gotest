@@ -122,9 +122,11 @@ func recordOf(hop *hop, request request, services []serviceTemplate) LogRecord {
 		attributes = append(attributes, Text("db.system", service.database))
 	}
 	if hop.parent >= 0 {
-		// ⇒ ⇒ **The parent's span** ⇒ ⇒ — the trace is a tree, and the
-		// attribute says which branch a record is on ⇒ ⇒ ⇒ ⇒.
-		attributes = append(attributes, Text(parentSpanAttribute, request.hops[hop.parent].spanHex))
+		// ⇒ ⇒ **The parent's span** ⇒ ⇒ — the record hangs on this hop's
+		// own span, and that span hangs on the caller's side of the call ⇒
+		// ⇒ ⇒ — so the attribute names the real parent, not the hop above ⇒
+		// ⇒ ⇒ ⇒.
+		attributes = append(attributes, Text(parentSpanAttribute, hop.callerSpanHex))
 	}
 
 	return LogRecord{
@@ -173,25 +175,22 @@ func backgroundRecord(service serviceTemplate, at int64) LogRecord {
 	}
 }
 
-// traceAndSpan: **the ids of a trace and a span** — base64 on the wire, the
-// protobuf's own encoding of bytes ⇒ ⇒.
-func traceAndSpan(rng *rand.Rand) (string, string) {
-	trace := make([]byte, 16)
-	span := make([]byte, 8)
-	for index := range trace {
-		trace[index] = byte(rng.Intn(256))
+// randomBytes: **a few bytes of randomness** — the ids are bytes, and the
+// wire wants them in base64 (the logs) or in hex (the spans) ⇒ ⇒.
+func randomBytes(rng *rand.Rand, count int) []byte {
+	raw := make([]byte, count)
+	for index := range raw {
+		raw[index] = byte(rng.Intn(256))
 	}
-	for index := range span {
-		span[index] = byte(rng.Intn(256))
-	}
-	return base64.StdEncoding.EncodeToString(trace), base64.StdEncoding.EncodeToString(span)
+	return raw
 }
 
-// hexOf: **the hex of a base64 id** — what the server keeps in its column.
-func hexOf(encoded string) string {
-	raw, err := base64.StdEncoding.DecodeString(encoded)
+// base64OfHex: **the base64 of a hex id** — the logs' wire wants the bytes
+// in base64, the spans' wire wants them in hex ⇒ ⇒ ⇒.
+func base64OfHex(id string) string {
+	raw, err := hex.DecodeString(id)
 	if err != nil {
-		return encoded
+		return ""
 	}
-	return hex.EncodeToString(raw)
+	return base64.StdEncoding.EncodeToString(raw)
 }

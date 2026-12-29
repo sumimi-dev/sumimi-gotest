@@ -15,20 +15,37 @@ import (
 
 // The paths of the telemetry.
 //
-// **The receivers are OTLP's own addresses** ⇒ ⇒ — `/v1/logs` and
-// `/v1/metrics` ⇒ ⇒ ⇒ — so a collector and this tool post to the same
-// place ⇒ ⇒ ⇒ ⇒.
+// **The receivers are OTLP's own addresses** ⇒ ⇒ — `/v1/logs`,
+// `/v1/metrics` and `/v1/traces` ⇒ ⇒ ⇒ — so a collector and this tool post
+// to the same place ⇒ ⇒ ⇒ ⇒.
 const (
 	LogsPath    = "/v1/logs"
 	MetricsPath = "/v1/metrics"
+	TracesPath  = "/v1/traces"
 )
 
 // The paths of the reads.
 const (
 	ReadLogsPath      = "/api/otel/logs"
 	ReadMetricsPath   = "/api/otel/metrics"
+	ReadTracesPath    = "/api/otel/traces"
 	ReadResourcesPath = "/api/otel/resources"
 )
+
+// The signals — **the three things the telemetry carries** ⇒ ⇒ — and the
+// ones a run sends when it is not told otherwise ⇒ ⇒ ⇒.
+const (
+	SignalLogs    = "logs"
+	SignalMetrics = "metrics"
+	SignalSpans   = "spans"
+)
+
+// DefaultSignals: **what a run sends when nothing is said** ⇒ ⇒ — the logs
+// and the metrics, the way it always was ⇒ ⇒ ⇒ — because the traces receiver
+// is newer than the tool ⇒ ⇒ ⇒ ⇒.
+func DefaultSignals() []string {
+	return []string{SignalLogs, SignalMetrics}
+}
 
 // SendOptions: where to send, and how hard.
 type SendOptions struct {
@@ -38,6 +55,9 @@ type SendOptions struct {
 	Token string
 	// How many files are in flight at once.
 	Concurrency int
+	// The signals to send — `logs`, `metrics`, `spans`. Empty means the
+	// default: the logs and the metrics.
+	Signals []string
 	// The client to send with. Nil means a fresh one.
 	HTTP *http.Client
 }
@@ -46,14 +66,16 @@ type SendOptions struct {
 type SendResult struct {
 	// How many files were sent.
 	Files int
-	// How many records and points were in them.
+	// How many records, points and spans were in them.
 	Records int
 	Points  int
+	Spans   int
 	// How long it took.
 	Wall time.Duration
-	// The records a second, and the points a second.
+	// The records a second, the points a second and the spans a second.
 	RecordsPerSecond float64
 	PointsPerSecond  float64
+	SpansPerSecond   float64
 	// The files that were refused, and why.
 	Errors []string
 }
@@ -62,6 +84,10 @@ type SendResult struct {
 //
 // **The manifest says what to send** ⇒ ⇒ — the files and their counts ⇒ ⇒
 // ⇒ — so the tool never has to open a file to know what it is ⇒ ⇒ ⇒ ⇒.
+//
+// ⇒ ⇒ **The signals say what is sent at all** ⇒ ⇒ — the logs and the metrics
+// go to their own receivers, the spans to theirs ⇒ ⇒ ⇒ — and a signal that
+// was not asked for is not sent ⇒ ⇒ ⇒ ⇒.
 func Send(ctx context.Context, dir string, options SendOptions) (*SendResult, error) {
 	manifest, err := LoadManifest(dir)
 	if err != nil {
@@ -69,6 +95,10 @@ func Send(ctx context.Context, dir string, options SendOptions) (*SendResult, er
 	}
 	if options.Concurrency <= 0 {
 		options.Concurrency = 1
+	}
+	signals := options.Signals
+	if len(signals) == 0 {
+		signals = DefaultSignals()
 	}
 	client := options.HTTP
 	if client == nil {
@@ -83,6 +113,10 @@ func Send(ctx context.Context, dir string, options SendOptions) (*SendResult, er
 	worker := func() {
 		defer wg.Done()
 		for file := range queue {
+			target, wanted := targetOf(file.Kind, signals)
+			if !wanted {
+				continue
+			}
 			path := filepath.Join(dir, file.Name)
 			body, err := os.ReadFile(path)
 			if err != nil {
@@ -90,10 +124,6 @@ func Send(ctx context.Context, dir string, options SendOptions) (*SendResult, er
 				result.Errors = append(result.Errors, fmt.Sprintf("%s: %v", file.Name, err))
 				lock.Unlock()
 				continue
-			}
-			target := LogsPath
-			if file.Kind == "metrics" {
-				target = MetricsPath
 			}
 			if err := post(ctx, client, options.BaseURL+target, options.Token, body); err != nil {
 				lock.Lock()
@@ -105,6 +135,7 @@ func Send(ctx context.Context, dir string, options SendOptions) (*SendResult, er
 			result.Files++
 			result.Records += file.Records
 			result.Points += file.Points
+			result.Spans += file.Spans
 			lock.Unlock()
 		}
 	}
@@ -125,8 +156,34 @@ func Send(ctx context.Context, dir string, options SendOptions) (*SendResult, er
 	if seconds > 0 {
 		result.RecordsPerSecond = float64(result.Records) / seconds
 		result.PointsPerSecond = float64(result.Points) / seconds
+		result.SpansPerSecond = float64(result.Spans) / seconds
 	}
 	return result, nil
+}
+
+// targetOf: **where a file goes**, and whether it goes at all.
+//
+// ⇒ ⇒ **The kinds and the signals are the same words** ⇒ ⇒ — `logs`,
+// `metrics`, `spans` ⇒ ⇒ ⇒ — so a run says what it wants in the words the
+// manifest uses ⇒ ⇒ ⇒ ⇒.
+func targetOf(kind string, signals []string) (string, bool) {
+	target := ""
+	switch kind {
+	case SignalLogs:
+		target = LogsPath
+	case SignalMetrics:
+		target = MetricsPath
+	case SignalSpans:
+		target = TracesPath
+	default:
+		return "", false
+	}
+	for _, signal := range signals {
+		if signal == kind {
+			return target, true
+		}
+	}
+	return target, false
 }
 
 // post: one file to the server.
@@ -215,13 +272,14 @@ func Read(ctx context.Context, client *http.Client, baseURL, token, path string)
 // rowsIn: how many rows an answer carries.
 //
 // **The answers are objects with one key** ⇒ ⇒ — `logs`, `metrics`,
-// `resources` ⇒ ⇒ ⇒ — so the count is the length of that list ⇒ ⇒ ⇒ ⇒.
+// `traces`, `resources` ⇒ ⇒ ⇒ — so the count is the length of that list ⇒ ⇒
+// ⇒ ⇒.
 func rowsIn(answer []byte) int {
 	var parsed map[string]json.RawMessage
 	if err := json.Unmarshal(answer, &parsed); err != nil {
 		return 0
 	}
-	for _, key := range []string{"logs", "metrics", "resources"} {
+	for _, key := range []string{"logs", "metrics", "traces", "resources"} {
 		raw, ok := parsed[key]
 		if !ok {
 			continue

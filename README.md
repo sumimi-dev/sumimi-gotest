@@ -80,16 +80,19 @@ entirely (a mirror, a local server).
 ## The telemetry
 
 **The OpenTelemetry path needs data too** — the receivers (`POST /v1/logs`,
-`POST /v1/metrics`) and the three reads. The dataset is **synthetic and made
-on demand**: it holds no real traffic, so it needs no key and no release
-asset, and the seed on the command line makes it reproducible byte for byte.
+`POST /v1/metrics`, `POST /v1/traces`) and the reads. The dataset is
+**synthetic and made on demand**: it holds no real traffic, so it needs no
+key and no release asset, and the seed on the command line makes it
+reproducible byte for byte.
 
 It is shaped like a real fleet — a gateway, an api, a worker, a search
 service, a frontend — and every service instance carries the well-known
 attributes (`host.*`, `container.*`, `cloud.*`, `process.*`, `service.*`) the
 server types into columns of their own. The metrics cover all five kinds the
 server knows, and one service fails hard inside a named window, so a filter
-on the time and the severity has something to find.
+on the time and the severity has something to find. The traces are the real
+thing too: a request is a tree of spans, a call is a client span and a server
+span, and the log records hang on the spans they happened in.
 
 See [`internal/otel/README.md`](internal/otel/README.md).
 

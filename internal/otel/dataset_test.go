@@ -1,8 +1,6 @@
 package otel
 
 import (
-	"encoding/base64"
-	"encoding/hex"
 	"math"
 	"sort"
 	"strconv"
@@ -98,16 +96,6 @@ func byTrace(records []flat) map[string][]flat {
 	return out
 }
 
-// spanHex: **the span of a record**, in hex — what the parent attribute
-// holds.
-func spanHex(record flat) string {
-	raw, err := base64.StdEncoding.DecodeString(record.record.SpanID)
-	if err != nil {
-		return record.record.SpanID
-	}
-	return hex.EncodeToString(raw)
-}
-
 // severityRank: **how bad a severity is** — the bigger, the worse.
 func severityRank(text string) int {
 	switch text {
@@ -200,48 +188,51 @@ func TestTheChain(t *testing.T) {
 	t.Logf("%d traces, %d of them one hop, the longest %d", len(traces), oneHop, longest)
 }
 
-// TestTheSpanTree: **the trace is a tree** — the parent of a record is
-// another record of the same trace, and the root has no parent.
+// TestTheSpanTree: **the trace is a tree** — the parent of a span is
+// another span of the same trace, and the root has no parent.
+//
+// ⇒ ⇒ **The tree is the spans' own, not the records'** ⇒ ⇒ — a record hangs
+// on a span, and a span hangs on the span that called it ⇒ ⇒ ⇒ — so the
+// tree is checked on the spans ⇒ ⇒ ⇒ ⇒.
 func TestTheSpanTree(t *testing.T) {
 	dataset, err := Generate(testConfig())
 	if err != nil {
 		t.Fatalf("the dataset: %v", err)
 	}
-	traces := byTrace(flatten(dataset))
+	traces := spansByTrace(flattenSpans(dataset))
 
 	for id, chain := range traces {
 		spans := map[string]bool{}
-		for _, record := range chain {
-			spans[spanHex(record)] = true
+		for _, span := range chain {
+			spans[span.id] = true
 		}
 		roots := 0
-		for _, record := range chain {
-			parent := record.strings[parentSpanAttribute]
-			if parent == "" {
+		for _, span := range chain {
+			if span.parent == "" {
 				roots++
 				continue
 			}
-			if !spans[parent] {
-				t.Errorf("the trace %s has a record whose parent %q is not in it", id, parent)
+			if !spans[span.parent] {
+				t.Errorf("the trace %s has a span whose parent %q is not in it", id, span.parent)
 			}
 		}
 		if roots != 1 {
 			t.Errorf("the trace %s has %d roots", id, roots)
 		}
 		if len(spans) != len(chain) {
-			t.Errorf("the trace %s has %d records and %d spans", id, len(chain), len(spans))
+			t.Errorf("the trace %s has %d spans and %d ids", id, len(chain), len(spans))
 		}
 	}
 }
 
-// TestTheChainFollowsTheGraph: **the hops of a trace are calls of the
+// TestTheChainFollowsTheGraph: **the spans of a trace are calls of the
 // graph** — the service below was called by the service above.
 func TestTheChainFollowsTheGraph(t *testing.T) {
 	dataset, err := Generate(testConfig())
 	if err != nil {
 		t.Fatalf("the dataset: %v", err)
 	}
-	traces := byTrace(flatten(dataset))
+	traces := spansByTrace(flattenSpans(dataset))
 
 	edges := map[string]bool{}
 	for _, edge := range dataset.Manifest.Graph {
@@ -252,22 +243,23 @@ func TestTheChainFollowsTheGraph(t *testing.T) {
 	}
 
 	for id, chain := range traces {
-		bySpan := map[string]flat{}
-		for _, record := range chain {
-			bySpan[spanHex(record)] = record
+		byID := map[string]flatSpan{}
+		for _, span := range chain {
+			byID[span.id] = span
 		}
-		for _, record := range chain {
-			parent := record.strings[parentSpanAttribute]
-			if parent == "" {
+		for _, span := range chain {
+			// ⇒ ⇒ **The caller's side is the one that hangs under the
+			// caller** ⇒ ⇒ — the client or the producer span ⇒ ⇒ ⇒.
+			if span.kind != spanKindServer && span.kind != spanKindConsumer {
 				continue
 			}
-			above, ok := bySpan[parent]
+			above, ok := byID[span.parent]
 			if !ok {
 				continue
 			}
-			if !edges[above.service+" -> "+record.service] {
+			if !edges[above.service+" -> "+span.service] {
 				t.Errorf("the trace %s has %s below %s, which the graph does not have",
-					id, record.service, above.service)
+					id, span.service, above.service)
 			}
 		}
 	}
@@ -280,36 +272,32 @@ func TestTheFailureInherits(t *testing.T) {
 	if err != nil {
 		t.Fatalf("the dataset: %v", err)
 	}
-	traces := byTrace(flatten(dataset))
+	traces := spansByTrace(flattenSpans(dataset))
 
 	failures := 0
 	for id, chain := range traces {
-		bySpan := map[string]flat{}
-		for _, record := range chain {
-			bySpan[spanHex(record)] = record
+		byID := map[string]flatSpan{}
+		for _, span := range chain {
+			byID[span.id] = span
 		}
-		for _, record := range chain {
-			// **The hop that broke** ⇒ ⇒ — it is the one with the 500 ⇒ ⇒ ⇒.
-			if record.numbers["http.status_code"] != 500 {
+		for _, span := range chain {
+			// **The span that broke** ⇒ ⇒ — it is the one with the 500 ⇒ ⇒ ⇒.
+			if span.numbers["http.status_code"] != 500 {
 				continue
 			}
 			failures++
-			if severityRank(record.record.SeverityText) < severityRank("ERROR") {
-				t.Errorf("the trace %s broke with a %s", id, record.record.SeverityText)
+			if span.status != statusError {
+				t.Errorf("the trace %s broke with the status %d", id, span.status)
 			}
-			parent := record.strings[parentSpanAttribute]
-			if parent == "" {
-				continue
-			}
-			above, ok := bySpan[parent]
+			above, ok := byID[span.parent]
 			if !ok {
 				continue
 			}
 			// ⇒ ⇒ **The caller inherits it** ⇒ ⇒ — a dependency that is down
 			// shows up in every service above it ⇒ ⇒ ⇒.
-			if severityRank(above.record.SeverityText) < severityRank("ERROR") {
-				t.Errorf("the trace %s: %s broke and %s said %s",
-					id, record.service, above.service, above.record.SeverityText)
+			if above.status != statusError {
+				t.Errorf("the trace %s: %s broke and %s said %d",
+					id, span.service, above.service, above.status)
 			}
 		}
 	}

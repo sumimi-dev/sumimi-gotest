@@ -99,6 +99,52 @@ type ExportLogsRequest struct {
 	ResourceLogs []ResourceLogs `json:"resourceLogs,omitempty"`
 }
 
+// Span: one span.
+//
+// ⇒ ⇒ **The ids are hex** ⇒ ⇒ — thirty-two characters for a trace, sixteen
+// for a span ⇒ ⇒ ⇒ — because that is the OTLP JSON encoding's own spelling
+// ⇒ ⇒ ⇒ ⇒.
+//
+// ⇒ ⇒ **The moments are strings** ⇒ ⇒ — a nanosecond since the epoch does
+// not fit in a float ⇒ ⇒ ⇒ — so they are decimal text on the wire ⇒ ⇒ ⇒ ⇒.
+type Span struct {
+	TraceID           string     `json:"traceId"`
+	SpanID            string     `json:"spanId"`
+	ParentSpanID      string     `json:"parentSpanId,omitempty"`
+	Name              string     `json:"name"`
+	Kind              int        `json:"kind"`
+	StartTimeUnixNano string     `json:"startTimeUnixNano"`
+	EndTimeUnixNano   string     `json:"endTimeUnixNano"`
+	Attributes        []KeyValue `json:"attributes,omitempty"`
+	Status            *Status    `json:"status,omitempty"`
+	Flags             uint32     `json:"flags,omitempty"`
+}
+
+// Status: how a span ended.
+//
+// ⇒ ⇒ **The code is the standard's own** ⇒ ⇒ — unset 0, ok 1, error 2 ⇒ ⇒ ⇒.
+type Status struct {
+	Code    int    `json:"code,omitempty"`
+	Message string `json:"message,omitempty"`
+}
+
+// ScopeSpans: the spans of one scope.
+type ScopeSpans struct {
+	Scope *Scope `json:"scope,omitempty"`
+	Spans []Span `json:"spans,omitempty"`
+}
+
+// ResourceSpans: the spans of one resource.
+type ResourceSpans struct {
+	Resource   *Resource    `json:"resource,omitempty"`
+	ScopeSpans []ScopeSpans `json:"scopeSpans,omitempty"`
+}
+
+// ExportSpansRequest: the OTLP traces request.
+type ExportSpansRequest struct {
+	ResourceSpans []ResourceSpans `json:"resourceSpans,omitempty"`
+}
+
 // Metric: a name, a kind and the points.
 type Metric struct {
 	Name        string                `json:"name"`
@@ -280,7 +326,7 @@ func Number(key string, number int64) KeyValue { return Attribute(key, IntValue(
 //
 // ⇒ ⇒ **The shape of the manifest is the contract** ⇒ ⇒ — a test reads it and
 // says what the dataset holds ⇒ ⇒ ⇒ — so the numbers of the requests, the
-// traces and the hops are in it ⇒ ⇒ ⇒ ⇒.
+// traces, the hops and the spans are in it ⇒ ⇒ ⇒ ⇒.
 type Manifest struct {
 	// The version of the manifest's own shape.
 	Version int `json:"version"`
@@ -320,12 +366,14 @@ type Burst struct {
 type File struct {
 	// The name of the file, in the directory.
 	Name string `json:"name"`
-	// What it holds: `logs` or `metrics`.
+	// What it holds: `logs`, `metrics` or `spans`.
 	Kind string `json:"kind"`
 	// How many log records it has.
 	Records int `json:"records,omitempty"`
 	// How many metric points it has.
 	Points int `json:"points,omitempty"`
+	// How many spans it has.
+	Spans int `json:"spans,omitempty"`
 }
 
 // Totals: the whole dataset in a few numbers.
@@ -333,12 +381,23 @@ type Totals struct {
 	Files        int `json:"files"`
 	LogRecords   int `json:"logRecords"`
 	MetricPoints int `json:"metricPoints"`
+	// How many spans there are.
+	Spans int `json:"spans"`
 	// How many requests there were.
 	Requests int `json:"requests"`
 	// How many records carry a trace id.
 	TracedRecords int `json:"tracedRecords"`
 	// How many records do not — the ones a service logs outside a request.
 	UntracedRecords int `json:"untracedRecords"`
+	// How many spans carry a log record.
+	SpansWithLog int `json:"spansWithLog"`
+	// How many carry none — the caller's side of a call, the work inside a
+	// service, the calls that were never logged about.
+	SpansWithoutLog int `json:"spansWithoutLog"`
+	// How many records hang on a span.
+	LogsWithSpan int `json:"logsWithSpan"`
+	// How many records hang on nothing — the background ones.
+	LogsWithoutSpan int `json:"logsWithoutSpan"`
 }
 
 // Traces: what the traces of the dataset look like.
@@ -351,6 +410,14 @@ type Traces struct {
 	MedianHops float64 `json:"medianHops"`
 	// The longest trace, in hops.
 	MaxHops int `json:"maxHops"`
+	// How many spans the traces have — "1" is a trace of one span.
+	Spans map[string]int `json:"spans"`
+	// The median number of spans in a trace.
+	MedianSpans float64 `json:"medianSpans"`
+	// The longest trace, in spans.
+	MaxSpans int `json:"maxSpans"`
+	// How many spans there are of each kind.
+	Kinds map[string]int `json:"kinds"`
 }
 
 // Edge: one call of the call graph.

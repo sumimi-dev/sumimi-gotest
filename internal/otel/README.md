@@ -1,9 +1,10 @@
 # otel — the OpenTelemetry dataset
 
-**What this is** — a synthetic set of OTLP logs and metrics, made on demand,
-sent to a Sumimi instance, and read back. It is the test data for the
-telemetry path: `POST /v1/logs`, `POST /v1/metrics`, and the three reads
-`GET /api/otel/logs`, `GET /api/otel/metrics`, `GET /api/otel/resources`.
+**What this is** — a synthetic set of OTLP logs, metrics and traces, made on
+demand, sent to a Sumimi instance, and read back. It is the test data for the
+telemetry path: `POST /v1/logs`, `POST /v1/metrics`, `POST /v1/traces`, and
+the reads `GET /api/otel/logs`, `GET /api/otel/metrics`,
+`GET /api/otel/resources`.
 
 **It is synthetic** — the corpus (`internal/corpus`) is encrypted and
 published because it holds a real umami snapshot, which is somebody's data.
@@ -26,7 +27,15 @@ go run ./cmd/sumimi-gotest otel send --dir dataset \
 # send it and measure the reading of it
 go run ./cmd/sumimi-gotest otel bench --dir dataset \
     --url http://127.0.0.1:3000 --token TOKEN
+
+# send the spans too
+go run ./cmd/sumimi-gotest otel send --dir dataset --signal all \
+    --url http://127.0.0.1:3000 --token TOKEN
 ```
+
+`--signal` says what goes to the server: `logs`, `metrics`, `spans`, or
+`all` ⇒ ⇒ — the default is the logs and the metrics, the way it was before
+the traces were there ⇒ ⇒ ⇒ — and the spans go to `POST /v1/traces` ⇒ ⇒ ⇒ ⇒.
 
 `--token` is a bearer token — a session token or an API key; the server takes
 both. When it is not given, the tool logs in with `--user` and `--password`
@@ -72,7 +81,8 @@ it ⇒ ⇒ ⇒.
 
 ⇒ ⇒ **The call graph makes the chain** ⇒ ⇒ — the request walks the calls,
 and every hop is a log record: the same trace id, its own span id, and the
-parent's span id in the `span.parent_span_id` attribute ⇒ ⇒ ⇒.
+parent's span id in the `span.parent_span_id` attribute ⇒ ⇒ ⇒ — and that
+parent is the caller's own span, the one the call was made under ⇒ ⇒ ⇒ ⇒.
 
 ⇒ ⇒ **The records are in the order the work happened** ⇒ ⇒ — the entry is
 the oldest, the deepest is the newest, and the gaps between them are the
@@ -88,6 +98,51 @@ failure is `ERROR` (or `FATAL`) with a 500 where it broke ⇒ ⇒ ⇒.
 ⇒ ⇒ **A failure is inherited** ⇒ ⇒ — the hops above it say 503 and `ERROR`
 too, because a dependency that is down shows up in every service above it ⇒
 ⇒ ⇒ ⇒.
+
+### The spans of a trace
+
+**A span is not a log record** ⇒ ⇒ — the span is the operation, and a record
+is an event that happened during it ⇒ ⇒ ⇒ — so the chain is built as spans
+first and the records are attached to them afterwards ⇒ ⇒ ⇒ ⇒.
+
+⇒ ⇒ **A call is two spans** ⇒ ⇒ — the caller has a **client** span of the
+call it made, and the callee has a **server** span of the request it
+answered ⇒ ⇒ ⇒ — and the client span is the parent of the server span, so
+the tree is the call graph itself ⇒ ⇒ ⇒ ⇒.
+
+⇒ ⇒ **The queue is a pair of its own** ⇒ ⇒ — the checkout puts the order on
+the queue and the worker takes it off, so the caller's span is a
+**producer** and the worker's is a **consumer** ⇒ ⇒ ⇒ — and they are of the
+same trace too ⇒ ⇒ ⇒ ⇒.
+
+⇒ ⇒ **The work inside a service is internal** ⇒ ⇒ — the query against the
+service's own store, the look in the cache, the render — each one is an
+**internal** span under the server span ⇒ ⇒ ⇒.
+
+⇒ ⇒ **The spans are named after the operation** ⇒ ⇒ — `POST /api/v1/orders`
+for a server span, the same name for the client span that made it,
+`SELECT orders` for the query ⇒ ⇒ ⇒ — and the kind says what it is: 1
+internal, 2 server, 3 client, 4 producer, 5 consumer ⇒ ⇒ ⇒ ⇒.
+
+⇒ ⇒ **The moments are strings** ⇒ ⇒ — a nanosecond since the epoch does not
+fit in a float ⇒ ⇒ ⇒ — so `startTimeUnixNano` and `endTimeUnixNano` are
+decimal text on the wire ⇒ ⇒ ⇒ ⇒.
+
+⇒ ⇒ **Most spans carry no record at all** ⇒ ⇒ — the caller's side of a call
+is not written about, and the work inside a service is not either ⇒ ⇒ ⇒ —
+so the spans without a log record are the larger half, while the records
+without a span are the background ones: a health check, a scheduled job ⇒ ⇒
+⇒ ⇒.
+
+⇒ ⇒ **The record hangs on its span** ⇒ ⇒ — the record's span id is the id of
+the span it happened in, and the `span.parent_span_id` attribute names that
+span's own parent ⇒ ⇒ ⇒ — so a reader can walk from a record to the call
+that made it ⇒ ⇒ ⇒ ⇒.
+
+⇒ ⇒ **A span may carry no record, one, or a few** ⇒ ⇒ — today the hop's own
+span carries the one record the service wrote, and the caller's side and the
+work inside the service carry none ⇒ ⇒ ⇒ — the model is the same one the
+data model uses, where an event happens during an operation ⇒ ⇒ ⇒ ⇒.
 
 ### The bones and the skin
 
@@ -123,11 +178,21 @@ are replaced, the replica count goes up and down with the load, and the node
 a pod runs on changes with the pod ⇒ ⇒ ⇒ — so `k8s.pod.name` and
 `service.instance.id` both change over a long window ⇒ ⇒ ⇒ ⇒.
 
-### The trace ids
+### The ids
 
 Most records carry a trace id; the ones that do not are the background
 records — a health check, a scheduled job, a periodic task — which have no
 request to be part of.
+
+⇒ ⇒ **The same bytes have two spellings** ⇒ ⇒ — the logs write the trace id
+and the span id in base64, because that is what the server's parser reads
+there, and the spans write them in hex, because that is the OTLP JSON
+encoding's own spelling ⇒ ⇒ ⇒ — so the two files say the same thing in the
+words their own format uses ⇒ ⇒ ⇒ ⇒.
+
+⇒ ⇒ **Every span has a trace id** ⇒ ⇒ — a span is always in a trace, even
+the internal ones ⇒ ⇒ ⇒ — and the ids are the same bytes in both files ⇒ ⇒
+⇒ ⇒.
 
 ## The files
 
@@ -135,10 +200,15 @@ request to be part of.
 | --- | --- |
 | `logs-NNN.json` | an OTLP logs request — `resourceLogs` → `scopeLogs` → `logRecords` |
 | `metrics-NNN.json` | an OTLP metrics request — `resourceMetrics` → `scopeMetrics` → `metrics` |
-| `manifest.json` | the counts per file and in total, the parameters, the traces, the call graph and the error burst's window |
+| `spans-NNN.json` | an OTLP traces request — `resourceSpans` → `scopeSpans` → `spans` |
+| `manifest.json` | the counts per file and in total, the parameters, the traces, the spans, the call graph and the error burst's window |
 
 The manifest is what makes the dataset assertable: a test reads the counts
 from it instead of counting the records itself.
+
+⇒ ⇒ **The manifest says how the spans sit** ⇒ ⇒ — how many there are, how
+many carry a record and how many do not, and how the traces are shaped: the
+hops of a trace, the spans of a trace, and the kinds of the spans ⇒ ⇒ ⇒ ⇒.
 
 ## The size of a file
 
@@ -178,14 +248,19 @@ with `SUMIMI_MAX_BODY_BYTES` to match** ⇒ ⇒ ⇒ ⇒ ⇒ ⇒ ⇒ ⇒ ⇒ ⇒ 
 - **The trace columns** — most records carry a 16-byte trace id and an 8-byte
   span id, base64 on the wire as OTLP wants them, and the parent span id in
   an attribute.
+- **The traces receiver** — the spans go to `POST /v1/traces` as an OTLP
+  traces request: hex ids, decimal moments, the kinds and the statuses, and a
+  parent that is a span of the same trace.
 
 ## The determinism
 
 The generator is `rand.New(rand.NewSource(seed))` — a local generator, never
 the package's own functions, which are seeded by the clock. The same seed
 and the same parameters give byte-identical files; another seed gives other
-bytes. The tests in `otel_test.go` and `dataset_test.go` check exactly that.
+bytes. The tests in `otel_test.go`, `dataset_test.go` and `spans_test.go`
+check exactly that.
 
 ⇒ ⇒ **The draw order is fixed** ⇒ ⇒ — the requests are made first, in a
-fixed order, and the records and the metrics are made from them afterwards ⇒
-⇒ ⇒ — so the bytes do not depend on how the records were put together ⇒ ⇒ ⇒ ⇒.
+fixed order, and the spans, the records and the metrics are made from them
+afterwards ⇒ ⇒ ⇒ — so the bytes do not depend on how the records were put
+together ⇒ ⇒ ⇒ ⇒.

@@ -1,6 +1,8 @@
 package otel
 
 import (
+	"encoding/base64"
+	"encoding/hex"
 	"fmt"
 	"math/rand"
 	"strconv"
@@ -58,6 +60,10 @@ type request struct {
 	order string
 	// The trace — one id for the whole chain.
 	traceID string
+	// The same trace, in hex — the spelling the spans use.
+	traceHex string
+	// The spans of the chain — the tree the instrumentation made.
+	spans []spanRecord
 	// The hops, in the order they happened.
 	hops []hop
 	// What happened to it: `ok`, `timeout` or `failed`.
@@ -74,6 +80,9 @@ type hop struct {
 	spanID string
 	// The same span, in hex — what the server keeps in its column.
 	spanHex string
+	// The caller's side of the call — **the span this hop hangs under**
+	// ⇒ ⇒ — the client's or the producer's, on the service above ⇒ ⇒ ⇒.
+	callerSpanHex string
 	// The route it answered on.
 	route route
 	// When it happened.
@@ -206,24 +215,26 @@ func buildRequest(rng *rand.Rand, services []serviceTemplate, at, end int64, bur
 
 	// **The ids come last** ⇒ ⇒ — the trace is one id and every hop has its
 	// own span ⇒ ⇒ ⇒.
-	traceID, _ := traceAndSpan(rng)
-	for index := range hops {
-		_, span := traceAndSpan(rng)
-		hops[index].spanID = span
-		hops[index].spanHex = hexOf(span)
-	}
-
 	out := request{
 		at:      at,
 		key:     key,
 		route:   entryRoute,
 		user:    user,
 		order:   order,
-		traceID: traceID,
 		hops:    hops,
 		outcome: outcome,
 	}
+	traceRaw := randomBytes(rng, 16)
+	out.traceID = base64.StdEncoding.EncodeToString(traceRaw)
+	out.traceHex = hex.EncodeToString(traceRaw)
+
+	// ⇒ ⇒ **The words come before the spans** ⇒ ⇒ — the span says how it
+	// went, so the span is made after the chain knows ⇒ ⇒ ⇒.
 	describe(rng, services, &out, origin)
+
+	// ⇒ ⇒ **The spans come after the words** ⇒ ⇒ — the tree is built from
+	// the chain, and the records are attached to it afterwards ⇒ ⇒ ⇒ ⇒.
+	buildRequestSpans(rng, &out, services)
 	return out
 }
 

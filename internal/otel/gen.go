@@ -96,6 +96,8 @@ type Dataset struct {
 	Logs []ExportLogsRequest
 	// The metric batches, in order.
 	Metrics []ExportMetricsRequest
+	// The span batches, in order.
+	Spans []ExportSpansRequest
 	// The manifest.
 	Manifest Manifest
 }
@@ -121,16 +123,18 @@ func Generate(config Config) (*Dataset, error) {
 	start := config.End - span
 	burst := burstWindow(config, services)
 
-	// ⇒ ⇒ **The requests come first** ⇒ ⇒ — the records and the metrics are
-	// made from them, so the draws happen in one order ⇒ ⇒ ⇒ ⇒.
+	// ⇒ ⇒ **The requests come first** ⇒ ⇒ — the spans, the records and the
+	// metrics are made from them, so the draws happen in one order ⇒ ⇒ ⇒ ⇒.
 	requests := buildRequests(rng, config, services, start, config.End, burst)
 	fleet := buildFleet(services, start, span)
 	groups := buildRecords(rng, requests, services, fleet, start, config.End)
+	spanGroups := buildSpans(requests, services, fleet)
 	metrics := makeMetrics(requests, services, start, config.End)
 
 	dataset := &Dataset{
 		Logs:    batchLogs(groups, services, config.Batch, config.MaxBytes),
 		Metrics: batchMetrics(services, metrics, config.Batch, config.MaxBytes),
+		Spans:   batchSpans(spanGroups, services, config.Batch, config.MaxBytes),
 	}
 	dataset.Manifest = manifestOf(dataset, config, services, requests, groups, burst)
 	return dataset, nil
@@ -172,6 +176,12 @@ func (d *Dataset) Write(dir string) error {
 	}
 	for index, batch := range d.Metrics {
 		name := fmt.Sprintf("metrics-%03d.json", index)
+		if err := writeJSON(filepath.Join(dir, name), batch); err != nil {
+			return err
+		}
+	}
+	for index, batch := range d.Spans {
+		name := fmt.Sprintf("spans-%03d.json", index)
 		if err := writeJSON(filepath.Join(dir, name), batch); err != nil {
 			return err
 		}
@@ -234,6 +244,46 @@ func batchLogs(groups []logGroup, services []serviceTemplate, batch, maxBytes in
 		}
 	}
 	if len(current.ResourceLogs) > 0 {
+		out = append(out, current)
+	}
+	return out
+}
+
+// batchSpans: the spans of every pod, cut into files.
+//
+// ⇒ ⇒ **The rules are the logs' rules** ⇒ ⇒ — the count and the bytes, and a
+// pod's spans may be split across files ⇒ ⇒ ⇒ — because the receiver takes
+// one body at a time and refuses the ones that are too big ⇒ ⇒ ⇒ ⇒.
+func batchSpans(groups []spanGroup, services []serviceTemplate, batch, maxBytes int) []ExportSpansRequest {
+	var out []ExportSpansRequest
+	current := ExportSpansRequest{}
+	size := sizeOfEmptySpans
+	for _, group := range groups {
+		resource := resourceOf(serviceByName(services, group.service), group.pod)
+		scope := scopeOf(group.service)
+		for _, chunk := range chunksOfSpans(group.spans, batch, maxBytes) {
+			entry := ResourceSpans{
+				Resource: resource,
+				ScopeSpans: []ScopeSpans{{
+					Scope: scope,
+					Spans: chunk,
+				}},
+			}
+			cost := sizeOfSpansGroup(entry)
+			if len(current.ResourceSpans) > 0 {
+				cost++ // the comma between the entries
+			}
+			if len(current.ResourceSpans) > 0 && size+cost > maxBytes {
+				out = append(out, current)
+				current = ExportSpansRequest{}
+				size = sizeOfEmptySpans
+				cost = sizeOfSpansGroup(entry)
+			}
+			current.ResourceSpans = append(current.ResourceSpans, entry)
+			size += cost
+		}
+	}
+	if len(current.ResourceSpans) > 0 {
 		out = append(out, current)
 	}
 	return out
@@ -317,6 +367,38 @@ func chunksOfRecords(records []LogRecord, batch, maxBytes int) [][]LogRecord {
 	return out
 }
 
+// chunksOfSpans: a pod's spans, cut into pieces.
+//
+// ⇒ ⇒ **The two limits again** ⇒ ⇒ — the count and the bytes ⇒ ⇒ ⇒ — and a
+// span that is on its own bigger than the limit is a piece of its own ⇒ ⇒ ⇒.
+func chunksOfSpans(spans []Span, batch, maxBytes int) [][]Span {
+	var out [][]Span
+	var current []Span
+	size := 0
+	for _, span := range spans {
+		encoded, err := json.Marshal(span)
+		if err != nil {
+			continue
+		}
+		cost := len(encoded)
+		if len(current) > 0 {
+			cost++ // the comma between the spans
+		}
+		if len(current) > 0 && (len(current) >= batch || size+cost > maxBytes) {
+			out = append(out, current)
+			current = nil
+			size = 0
+			cost = len(encoded)
+		}
+		current = append(current, span)
+		size += cost
+	}
+	if len(current) > 0 {
+		out = append(out, current)
+	}
+	return out
+}
+
 // The bytes of an empty file — the wrapper around the list.
 //
 // **The size is exact** ⇒ ⇒ — the wrapper is fixed and the entries are
@@ -325,7 +407,17 @@ func chunksOfRecords(records []LogRecord, batch, maxBytes int) [][]LogRecord {
 const (
 	sizeOfEmptyLogs    = len(`{"resourceLogs":[]}`)
 	sizeOfEmptyMetrics = len(`{"resourceMetrics":[]}`)
+	sizeOfEmptySpans   = len(`{"resourceSpans":[]}`)
 )
+
+// sizeOfSpansGroup: how many bytes one resource's spans take.
+func sizeOfSpansGroup(group ResourceSpans) int {
+	encoded, err := json.Marshal(group)
+	if err != nil {
+		return 0
+	}
+	return len(encoded)
+}
 
 // sizeOfLogsGroup: how many bytes one resource's logs take.
 func sizeOfLogsGroup(group ResourceLogs) int {
@@ -434,7 +526,7 @@ func scopeOf(service string) *Scope {
 // manifestOf: what the dataset says about itself.
 func manifestOf(dataset *Dataset, config Config, services []serviceTemplate, requests []request, groups []logGroup, burst Burst) Manifest {
 	manifest := Manifest{
-		Version: 2,
+		Version: 3,
 		Params: Params{
 			Seed:        config.Seed,
 			Services:    config.Services,
@@ -480,6 +572,34 @@ func manifestOf(dataset *Dataset, config Config, services []serviceTemplate, req
 		MaxHops:    maxOf(depths),
 	}
 
+	// ⇒ ⇒ **The traces say how many spans they have** ⇒ ⇒ — the tree of each
+	// one, the median of them and the longest ⇒ ⇒ ⇒ ⇒.
+	spans := map[string]int{}
+	depths = depths[:0]
+	kinds := map[string]int{}
+	total := 0
+	for _, request := range requests {
+		count := len(request.spans)
+		depths = append(depths, count)
+		spans[strconv.Itoa(count)]++
+		total += count
+		for _, span := range request.spans {
+			kinds[kindName(span.kind)]++
+		}
+	}
+	sort.Ints(depths)
+	manifest.Traces.Spans = spans
+	manifest.Traces.MedianSpans = medianOf(depths)
+	manifest.Traces.MaxSpans = maxOf(depths)
+	manifest.Traces.Kinds = kinds
+
+	// ⇒ ⇒ **The spans and the records are told apart** ⇒ ⇒ — a span that
+	// carries a record, and a record that carries a span ⇒ ⇒ ⇒.
+	manifest.Totals.SpansWithLog = traced
+	manifest.Totals.SpansWithoutLog = total - traced
+	manifest.Totals.LogsWithSpan = traced
+	manifest.Totals.LogsWithoutSpan = untraced
+
 	for index, batch := range dataset.Logs {
 		count := 0
 		for _, group := range batch.ResourceLogs {
@@ -509,6 +629,20 @@ func manifestOf(dataset *Dataset, config Config, services []serviceTemplate, req
 			Points: count,
 		})
 		manifest.Totals.MetricPoints += count
+	}
+	for index, batch := range dataset.Spans {
+		count := 0
+		for _, group := range batch.ResourceSpans {
+			for _, scope := range group.ScopeSpans {
+				count += len(scope.Spans)
+			}
+		}
+		manifest.Files = append(manifest.Files, File{
+			Name:  fmt.Sprintf("spans-%03d.json", index),
+			Kind:  "spans",
+			Spans: count,
+		})
+		manifest.Totals.Spans += count
 	}
 	manifest.Totals.Files = len(manifest.Files)
 	return manifest

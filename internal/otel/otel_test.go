@@ -123,9 +123,13 @@ func TestValidity(t *testing.T) {
 	if manifest.Totals.LogRecords == 0 {
 		t.Error("the manifest says there are no log records")
 	}
+	if manifest.Totals.Spans == 0 {
+		t.Error("the manifest says there are no spans")
+	}
 
 	logs := 0
 	points := 0
+	spans := 0
 	for _, file := range manifest.Files {
 		body := read(t, filepath.Join(dir, file.Name))
 		switch file.Kind {
@@ -167,6 +171,24 @@ func TestValidity(t *testing.T) {
 				t.Errorf("%s has %d points, the manifest says %d", file.Name, count, file.Points)
 			}
 			points += count
+		case "spans":
+			var request ExportSpansRequest
+			if err := json.Unmarshal(body, &request); err != nil {
+				t.Fatalf("%s is not an OTLP traces request: %v", file.Name, err)
+			}
+			count := 0
+			for _, group := range request.ResourceSpans {
+				if group.Resource == nil {
+					t.Errorf("%s has a group without a resource", file.Name)
+				}
+				for _, scope := range group.ScopeSpans {
+					count += len(scope.Spans)
+				}
+			}
+			if count != file.Spans {
+				t.Errorf("%s has %d spans, the manifest says %d", file.Name, count, file.Spans)
+			}
+			spans += count
 		default:
 			t.Errorf("%s is of the unknown kind %q", file.Name, file.Kind)
 		}
@@ -176,6 +198,9 @@ func TestValidity(t *testing.T) {
 	}
 	if points != manifest.Totals.MetricPoints {
 		t.Errorf("the files have %d points, the manifest says %d", points, manifest.Totals.MetricPoints)
+	}
+	if spans != manifest.Totals.Spans {
+		t.Errorf("the files have %d spans, the manifest says %d", spans, manifest.Totals.Spans)
 	}
 }
 
@@ -501,5 +526,13 @@ func TestASmallerLimitMakesSmallerFiles(t *testing.T) {
 	}
 	if one.Manifest.Totals.LogRecords != two.Manifest.Totals.LogRecords {
 		t.Errorf("the records are %d and %d", one.Manifest.Totals.LogRecords, two.Manifest.Totals.LogRecords)
+	}
+	// ⇒ ⇒ **The spans are cut the same way** ⇒ ⇒ — the limit is the limit
+	// ⇒ ⇒ ⇒ — and the spans are all still there ⇒ ⇒ ⇒ ⇒.
+	if len(two.Spans) <= len(one.Spans) {
+		t.Errorf("the small limit made %d span files, the big one %d", len(two.Spans), len(one.Spans))
+	}
+	if one.Manifest.Totals.Spans != two.Manifest.Totals.Spans {
+		t.Errorf("the spans are %d and %d", one.Manifest.Totals.Spans, two.Manifest.Totals.Spans)
 	}
 }

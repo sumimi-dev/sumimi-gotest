@@ -470,8 +470,11 @@ func otelGenCommand(arguments []string) {
 	fmt.Printf("the requests:   %s\n", group(int64(dataset.Manifest.Totals.Requests)))
 	fmt.Printf("the records:    %s log records, %s metric points\n",
 		group(int64(dataset.Manifest.Totals.LogRecords)), group(int64(dataset.Manifest.Totals.MetricPoints)))
-	fmt.Printf("the traces:     %s, the median one is %d hops\n",
-		group(int64(dataset.Manifest.Traces.Count)), int(dataset.Manifest.Traces.MedianHops))
+	fmt.Printf("the spans:      %s, %s of them without a log\n",
+		group(int64(dataset.Manifest.Totals.Spans)), group(int64(dataset.Manifest.Totals.SpansWithoutLog)))
+	fmt.Printf("the traces:     %s, the median one is %d hops and %d spans\n",
+		group(int64(dataset.Manifest.Traces.Count)), int(dataset.Manifest.Traces.MedianHops),
+		int(dataset.Manifest.Traces.MedianSpans))
 	fmt.Printf("the files:      %d\n", dataset.Manifest.Totals.Files)
 	fmt.Printf("the range:      %s → %s\n",
 		time.Unix(0, dataset.Manifest.Params.EndUnixNano-int64(dataset.Manifest.Params.Minutes)*60*int64(time.Second)).UTC().Format(time.RFC3339),
@@ -488,6 +491,7 @@ func otelSendCommand(arguments []string) {
 	url := flags.String("url", "http://127.0.0.1:3000", "the server's base URL")
 	token := flags.String("token", os.Getenv("SUMIMI_API_TOKEN"), "the bearer token (the environment is the better way)")
 	concurrency := flags.Int("concurrency", 4, "how many files are in flight at once")
+	signal := flags.String("signal", "logs,metrics", "what to send: logs, metrics, spans, or all")
 	user := flags.String("user", "admin", "the user to log in with, when there is no token")
 	password := flags.String("password", os.Getenv("SUMIMI_ADMIN_PASSWORD"), "the password, when there is no token")
 	_ = flags.Parse(arguments)
@@ -501,6 +505,7 @@ func otelSendCommand(arguments []string) {
 		BaseURL:     *url,
 		Token:       bearer,
 		Concurrency: *concurrency,
+		Signals:     otelSignals(*signal),
 	})
 	if err != nil {
 		fail("the dataset could not be sent: %v", err)
@@ -515,6 +520,7 @@ func otelBenchCommand(arguments []string) {
 	url := flags.String("url", "http://127.0.0.1:3000", "the server's base URL")
 	token := flags.String("token", os.Getenv("SUMIMI_API_TOKEN"), "the bearer token (the environment is the better way)")
 	concurrency := flags.Int("concurrency", 4, "how many files are in flight at once")
+	signal := flags.String("signal", "logs,metrics", "what to send: logs, metrics, spans, or all")
 	limit := flags.Int("limit", 1000, "how many rows a read asks for")
 	user := flags.String("user", "admin", "the user to log in with, when there is no token")
 	password := flags.String("password", os.Getenv("SUMIMI_ADMIN_PASSWORD"), "the password, when there is no token")
@@ -525,10 +531,12 @@ func otelBenchCommand(arguments []string) {
 		fail("could not get a token: %v", err)
 	}
 
+	signals := otelSignals(*signal)
 	result, err := otel.Send(context.Background(), *dir, otel.SendOptions{
 		BaseURL:     *url,
 		Token:       bearer,
 		Concurrency: *concurrency,
+		Signals:     signals,
 	})
 	if err != nil {
 		fail("the dataset could not be sent: %v", err)
@@ -554,15 +562,48 @@ func otelBenchCommand(arguments []string) {
 		}
 		fmt.Printf("%-14s %s rows, %d bytes in %s\n", read.name+":", group(int64(answer.Rows)), answer.Bytes, answer.Wall.Round(time.Millisecond))
 	}
+
+	// ⇒ ⇒ **The traces are read only when they were sent** ⇒ ⇒ — the read is
+	// newer than the server's own history, and a run that did not send the
+	// spans has nothing to read back ⇒ ⇒ ⇒ ⇒.
+	if !hasSignal(signals, otel.SignalSpans) {
+		return
+	}
+	answer, err := otel.Read(context.Background(), httpClient, *url, bearer, otel.ReadTracesPath+"?limit="+strconv.Itoa(*limit))
+	if err != nil {
+		fmt.Printf("%-14s not there yet — %v\n", "the traces:", err)
+		return
+	}
+	fmt.Printf("%-14s %s rows, %d bytes in %s\n", "the traces:", group(int64(answer.Rows)), answer.Bytes, answer.Wall.Round(time.Millisecond))
+}
+
+// otelSignals: **the signals a run asks for** — `all` means every one of
+// them.
+func otelSignals(text string) []string {
+	if strings.TrimSpace(text) == "all" {
+		return []string{otel.SignalLogs, otel.SignalMetrics, otel.SignalSpans}
+	}
+	return splitList(text)
+}
+
+// hasSignal: **whether a signal is in the list**.
+func hasSignal(signals []string, name string) bool {
+	for _, signal := range signals {
+		if signal == name {
+			return true
+		}
+	}
+	return false
 }
 
 // printSendResult: what the sending did.
 func printSendResult(result *otel.SendResult) {
 	fmt.Printf("the files:      %d sent\n", result.Files)
-	fmt.Printf("the records:    %s log records, %s metric points\n",
-		group(int64(result.Records)), group(int64(result.Points)))
+	fmt.Printf("the records:    %s log records, %s metric points, %s spans\n",
+		group(int64(result.Records)), group(int64(result.Points)), group(int64(result.Spans)))
 	fmt.Printf("the wall time:  %s\n", result.Wall.Round(time.Millisecond))
-	fmt.Printf("the rate:       %.0f records/s, %.0f points/s\n", result.RecordsPerSecond, result.PointsPerSecond)
+	fmt.Printf("the rate:       %.0f records/s, %.0f points/s, %.0f spans/s\n",
+		result.RecordsPerSecond, result.PointsPerSecond, result.SpansPerSecond)
 	if len(result.Errors) > 0 {
 		fmt.Printf("the errors:     %s\n", strings.Join(result.Errors, "; "))
 	}
