@@ -17,7 +17,7 @@ func testConfig() Config {
 	return Config{
 		Seed:     424242,
 		Services: 5,
-		Logs:     4000,
+		Requests: 2000,
 		Minutes:  60,
 		End:      testEnd,
 		Batch:    1500,
@@ -114,11 +114,14 @@ func TestValidity(t *testing.T) {
 	if err != nil {
 		t.Fatalf("the manifest: %v", err)
 	}
-	if manifest.Totals.LogRecords != testConfig().Logs {
-		t.Errorf("the manifest says %d log records, %d were asked for", manifest.Totals.LogRecords, testConfig().Logs)
+	if manifest.Totals.Requests != testConfig().Requests {
+		t.Errorf("the manifest says %d requests, %d were asked for", manifest.Totals.Requests, testConfig().Requests)
 	}
 	if manifest.Totals.Files != len(manifest.Files) {
 		t.Errorf("the manifest says %d files and lists %d", manifest.Totals.Files, len(manifest.Files))
+	}
+	if manifest.Totals.LogRecords == 0 {
+		t.Error("the manifest says there are no log records")
 	}
 
 	logs := 0

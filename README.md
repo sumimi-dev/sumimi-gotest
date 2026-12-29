@@ -32,7 +32,7 @@ sumimi-gotest axes --binary ./sumimi --backends duckdb,sqlite --days 1095
 sumimi-gotest corpus --version v1 --out corpus
 
 # The telemetry: a dataset, sent and read back.
-sumimi-gotest otel gen --out dataset --seed 20260101 --services 5 --logs 20000
+sumimi-gotest otel gen --out dataset --seed 20260101 --services 6 --requests 4000
 sumimi-gotest otel bench --dir dataset --url http://127.0.0.1:3000 --token TOKEN
 ```
 

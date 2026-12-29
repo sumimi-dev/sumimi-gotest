@@ -1,193 +1,197 @@
 package otel
 
 import (
+	"encoding/base64"
+	"encoding/hex"
 	"math/rand"
+	"sort"
 	"strconv"
-	"strings"
+	"time"
 )
 
-// The severities, and their numbers.
+// A group of records — **the records of one pod**, under one resource.
 //
-// **OTel's own numbers** ⇒ ⇒ — TRACE is 1, DEBUG is 5, INFO is 9, WARN is
-// 13, ERROR is 17, FATAL is 21 ⇒ ⇒ ⇒ — so a reader of the file knows what
-// the severity means without looking it up ⇒ ⇒ ⇒ ⇒.
-var severities = []severity{
-	{"TRACE", 1, 20},
-	{"DEBUG", 5, 80},
-	{"INFO", 9, 800},
-	{"WARN", 13, 70},
-	{"ERROR", 17, 25},
-	{"FATAL", 21, 5},
+// ⇒ ⇒ **The pod is the resource** ⇒ ⇒ — every pod of a service has its own
+// instance id, its own node and its own process ⇒ ⇒ ⇒ — because that is what
+// a collector sees ⇒ ⇒ ⇒ ⇒.
+type logGroup struct {
+	// The service the pod belongs to.
+	service string
+	// The pod the records came from.
+	pod pod
+	// The records, in time order.
+	records []LogRecord
 }
 
-// A severity: its text, its number, and how much of it there is.
-type severity struct {
-	Text   string
-	Number int
-	// How many of a thousand records carry it, outside the burst.
-	Weight int
+// The parent span id attribute — **the name the collector uses**.
+//
+// ⇒ ⇒ **The semantic conventions have no attribute for it** ⇒ ⇒ — the log
+// data model carries a trace id and a span id and nothing else ⇒ ⇒ ⇒ — so
+// the parent is carried as a plain attribute, and the name is the one the
+// collector's own path uses: `span.parent_span_id` ⇒ ⇒ ⇒ ⇒.
+const parentSpanAttribute = "span.parent_span_id"
+
+// buildRecords: **the log records of the dataset**, grouped by pod.
+//
+// ⇒ ⇒ **The records come from the requests** ⇒ ⇒ — one record per hop, in
+// the order the hops happened ⇒ ⇒ ⇒ — and the background records are the
+// ones a service logs when no request is around ⇒ ⇒ ⇒ ⇒.
+func buildRecords(rng *rand.Rand, requests []request, services []serviceTemplate, fleet *fleet, start, end int64) []logGroup {
+	groups := map[string]*logGroup{}
+	order := []string{}
+
+	groupFor := func(service string, at int64, key string) *logGroup {
+		one, ok := fleet.podFor(service, at, key)
+		if !ok {
+			one = pod{
+				name:      service + "-unknown",
+				instance:  service + "-unknown",
+				container: "0000000000000000",
+				host:      services[0].hosts[0],
+				pid:       1,
+			}
+		}
+		id := service + "|" + one.instance
+		group, ok := groups[id]
+		if !ok {
+			group = &logGroup{service: service, pod: one}
+			groups[id] = group
+			order = append(order, id)
+		}
+		return group
+	}
+
+	for _, request := range requests {
+		for index := range request.hops {
+			hop := &request.hops[index]
+			group := groupFor(hop.service, hop.at, request.traceID)
+			group.records = append(group.records, recordOf(hop, request, services))
+		}
+	}
+
+	// **The background records** ⇒ ⇒ — the ones a service logs when no
+	// request is around: a health check, a scheduled job, a periodic task
+	// ⇒ ⇒ ⇒.
+	for _, service := range services {
+		for minute := 0; minute < int((end-start)/int64(time.Minute)); minute++ {
+			at := start + int64(minute)*int64(time.Minute)
+			for repeat := 0; repeat < 2; repeat++ {
+				at += 30 * int64(time.Second)
+				if at >= end {
+					break
+				}
+				group := groupFor(service.name, at, service.name+strconv.Itoa(minute))
+				group.records = append(group.records, backgroundRecord(service, at))
+			}
+		}
+	}
+
+	out := make([]logGroup, 0, len(order))
+	for _, id := range order {
+		group := groups[id]
+		sort.SliceStable(group.records, func(left, right int) bool {
+			return group.records[left].TimeUnixNano < group.records[right].TimeUnixNano
+		})
+		out = append(out, *group)
+	}
+	return out
 }
 
-// makeRecords: the log records of one service.
-//
-// **The records are spread over the whole range** ⇒ ⇒ — the moment of each
-// is drawn from it, with the service's own clock offset on top ⇒ ⇒ ⇒ — so
-// the records of the services interleave the way the records of a real
-// fleet do ⇒ ⇒ ⇒ ⇒.
-//
-// ⇒ ⇒ **The burst is the one thing that is not even** ⇒ ⇒ — inside the
-// burst window the service mostly fails ⇒ ⇒ ⇒ — so a query over the window
-// finds something and a query over the rest does not ⇒ ⇒ ⇒ ⇒.
-func makeRecords(rng *rand.Rand, service serviceTemplate, config Config, start, span int64, burst Burst, index, serviceCount int) []LogRecord {
-	count := shareOf(config.Logs, service.weight, index, serviceCount)
-	if count == 0 {
-		return nil
+// recordOf: **the log record of one hop**.
+func recordOf(hop *hop, request request, services []serviceTemplate) LogRecord {
+	service := serviceByName(services, hop.service)
+	at := hop.at + service.clockSkew
+
+	attributes := []KeyValue{
+		Text("http.method", hop.route.method),
+		Text("http.route", hop.route.path),
+		Number("http.status_code", int64(hop.status)),
+		Text("http.target", hop.route.path),
+		Text("user.id", request.user),
+		Text("deployment.environment", service.environment),
+		Text("k8s.namespace.name", service.namespace),
+		Text("thread.name", service.thread),
+		// ⇒ ⇒ **The bones of the state machine** ⇒ ⇒ — the state, where it
+		// came from, where it goes, and what a person says ⇒ ⇒ ⇒ ⇒.
+		Text("state", hop.state),
+		Text("state_from", hop.stateFrom),
+		Text("state_to", hop.stateTo),
+		Text("comment", hop.comment),
 	}
-	records := make([]LogRecord, 0, count)
-	for number := 0; number < count; number++ {
-		// **The moment is inside the range** ⇒ ⇒ — and the service's clock
-		// is off by a little, so the records of two services do not land
-		// on the same nanosecond ⇒ ⇒ ⇒.
-		moment := start + rng.Int63n(span) + service.clockSkew
-
-		picked := pickSeverity(rng)
-		if service.name == burst.Service && moment >= burst.StartUnixNano && moment < burst.EndUnixNano {
-			// **Inside the burst the service is broken** ⇒ ⇒ — most of what
-			// it says is a failure ⇒ ⇒ ⇒ — which is what makes the window
-			// worth filtering for ⇒ ⇒ ⇒ ⇒.
-			picked = pickSeverityWeighted(rng, map[string]int{
-				"TRACE": 0, "DEBUG": 20, "INFO": 80, "WARN": 100, "ERROR": 600, "FATAL": 200,
-			})
-		}
-
-		route := service.routes[rng.Intn(len(service.routes))]
-		status := statusFor(picked.Text, rng)
-		milliseconds := 1 + rng.Intn(400)
-		userID := "user-" + strconv.Itoa(rng.Intn(service.users))
-		pod := service.name + "-" + strings.TrimPrefix(service.instance, "-") + "-" + strconv.Itoa(rng.Intn(1000))
-
-		record := LogRecord{
-			TimeUnixNano:         strconv.FormatInt(moment, 10),
-			ObservedTimeUnixNano: strconv.FormatInt(moment+rng.Int63n(2_000_000), 10),
-			SeverityNumber:       picked.Number,
-			SeverityText:         picked.Text,
-			Body:                 StringValue(fillBody(rng, service, route, status, milliseconds, userID)),
-			Attributes:           recordAttributes(service, route, status, milliseconds, userID, pod),
-			Flags:                uint32(rng.Intn(2)),
-		}
-
-		// **Some of the records belong to a trace** ⇒ ⇒ — a third of them,
-		// which is about what a real service produces ⇒ ⇒ ⇒ — so the trace
-		// and span columns are not empty everywhere ⇒ ⇒ ⇒ ⇒.
-		if rng.Intn(3) == 0 {
-			record.TraceID, record.SpanID = traceAndSpan(rng)
-		}
-
-		// **Some of the records are a state machine's snapshot** ⇒ ⇒ — a
-		// fifth of them ⇒ ⇒ ⇒ — so the bones and the skin have something in
-		// them ⇒ ⇒ ⇒ ⇒.
-		if rng.Intn(5) == 0 {
-			record.Attributes = append(record.Attributes, stateAttributes(rng, service)...)
-		}
-
-		records = append(records, record)
+	if service.database != "" {
+		attributes = append(attributes, Text("db.system", service.database))
 	}
-	return records
+	if hop.parent >= 0 {
+		// ⇒ ⇒ **The parent's span** ⇒ ⇒ — the trace is a tree, and the
+		// attribute says which branch a record is on ⇒ ⇒ ⇒ ⇒.
+		attributes = append(attributes, Text(parentSpanAttribute, request.hops[hop.parent].spanHex))
+	}
+
+	return LogRecord{
+		TimeUnixNano:         strconv.FormatInt(at, 10),
+		ObservedTimeUnixNano: strconv.FormatInt(at+observedDelay(hop), 10),
+		SeverityNumber:       severityNumbers[hop.severity],
+		SeverityText:         hop.severity,
+		Body:                 StringValue(hop.body),
+		Attributes:           attributes,
+		TraceID:              request.traceID,
+		SpanID:               hop.spanID,
+		Flags:                1,
+	}
 }
 
-// shareOf: how many records one service has.
-//
-// **The traffic is not even** ⇒ ⇒ — the gateway has more of it than the
-// payment service ⇒ ⇒ ⇒ — and the count is exact, so the dataset has the
-// number of records that was asked for ⇒ ⇒ ⇒ ⇒.
-func shareOf(total, weight, index, serviceCount int) int {
-	weights := 0
-	for _, service := range catalog[:serviceCount] {
-		weights += service.weight
-	}
-	assigned := 0
-	for other, service := range catalog[:serviceCount] {
-		if other == index {
-			continue
-		}
-		assigned += total * service.weight / weights
-	}
-	if index == 0 {
-		// **The first service takes the remainder** ⇒ ⇒ — so the counts add
-		// up to the number that was asked for, with nothing lost to the
-		// division ⇒ ⇒ ⇒.
-		return total - assigned
-	}
-	return total * weight / weights
+// observedDelay: **how long the record took to be seen** — a few
+// milliseconds, and the same for the same hop every time.
+func observedDelay(hop *hop) int64 {
+	return int64(hashOf(hop.spanID, "observed") % 3_000_000)
 }
 
-// pickSeverity: a severity, by the ordinary mix.
-func pickSeverity(rng *rand.Rand) severity {
-	weights := map[string]int{}
-	for _, one := range severities {
-		weights[one.Text] = one.Weight
+// backgroundRecord: **a record a service writes when no request is around**.
+//
+// ⇒ ⇒ **No trace id** ⇒ ⇒ — there is no request to be part of ⇒ ⇒ ⇒ — and
+// the body says what the service was doing on its own ⇒ ⇒ ⇒ ⇒.
+func backgroundRecord(service serviceTemplate, at int64) LogRecord {
+	body := service.background[int(hashOf(service.name, strconv.FormatInt(at, 10))%uint64(len(service.background)))]
+	milliseconds := 1 + int(hashOf(service.name, strconv.FormatInt(at, 10), "ms")%40)
+	body = replaceAll(body, "{{ms}}", strconv.Itoa(milliseconds))
+	route := service.routes[0]
+	return LogRecord{
+		TimeUnixNano:         strconv.FormatInt(at, 10),
+		ObservedTimeUnixNano: strconv.FormatInt(at+1_000_000, 10),
+		SeverityNumber:       severityNumbers["INFO"],
+		SeverityText:         "INFO",
+		Body:                 StringValue(body),
+		Attributes: []KeyValue{
+			Text("http.method", route.method),
+			Text("http.route", route.path),
+			Number("http.status_code", 200),
+			Text("http.target", route.path),
+			Text("deployment.environment", service.environment),
+			Text("k8s.namespace.name", service.namespace),
+			Text("thread.name", service.thread),
+		},
 	}
-	return pickSeverityWeighted(rng, weights)
 }
 
-// pickSeverityWeighted: a severity, by the weights given.
-//
-// **The draw is one number against the total** ⇒ ⇒ — so the mix is the
-// mix ⇒ ⇒ ⇒ — and the weights are the same on every run ⇒ ⇒ ⇒ ⇒.
-func pickSeverityWeighted(rng *rand.Rand, weights map[string]int) severity {
-	total := 0
-	for _, one := range severities {
-		total += weights[one.Text]
+// traceAndSpan: **the ids of a trace and a span** — base64 on the wire, the
+// protobuf's own encoding of bytes ⇒ ⇒.
+func traceAndSpan(rng *rand.Rand) (string, string) {
+	trace := make([]byte, 16)
+	span := make([]byte, 8)
+	for index := range trace {
+		trace[index] = byte(rng.Intn(256))
 	}
-	draw := rng.Intn(total)
-	for _, one := range severities {
-		if draw < weights[one.Text] {
-			return one
-		}
-		draw -= weights[one.Text]
+	for index := range span {
+		span[index] = byte(rng.Intn(256))
 	}
-	return severities[2]
+	return base64.StdEncoding.EncodeToString(trace), base64.StdEncoding.EncodeToString(span)
 }
 
-// statusFor: the status code a record of this severity carries.
-//
-// **A failure is a failure on the wire too** ⇒ ⇒ — the status follows the
-// severity ⇒ ⇒ ⇒ — so a filter on the status and a filter on the severity
-// find the same records ⇒ ⇒ ⇒ ⇒.
-func statusFor(text string, rng *rand.Rand) int {
-	switch text {
-	case "FATAL":
-		return 500
-	case "ERROR":
-		if rng.Intn(2) == 0 {
-			return 500
-		}
-		return 503
-	case "WARN":
-		if rng.Intn(3) == 0 {
-			return 429
-		}
-		return 503
-	case "INFO", "DEBUG", "TRACE":
-		if rng.Intn(20) == 0 {
-			return 404
-		}
-		return 200
+// hexOf: **the hex of a base64 id** — what the server keeps in its column.
+func hexOf(encoded string) string {
+	raw, err := base64.StdEncoding.DecodeString(encoded)
+	if err != nil {
+		return encoded
 	}
-	return 200
-}
-
-// fillBody: the body of a record.
-//
-// **The body says what happened** ⇒ ⇒ — the route, the status, the time it
-// took, the user ⇒ ⇒ ⇒ — because a body of "hello world" tells a reader
-// nothing about the dataset ⇒ ⇒ ⇒ ⇒.
-func fillBody(rng *rand.Rand, service serviceTemplate, route route, status, milliseconds int, userID string) string {
-	body := service.bodies[rng.Intn(len(service.bodies))]
-	body = strings.ReplaceAll(body, "{{method}}", route.method)
-	body = strings.ReplaceAll(body, "{{route}}", route.path)
-	body = strings.ReplaceAll(body, "{{status}}", strconv.Itoa(status))
-	body = strings.ReplaceAll(body, "{{ms}}", strconv.Itoa(milliseconds))
-	body = strings.ReplaceAll(body, "{{id}}", userID)
-	return body
+	return hex.EncodeToString(raw)
 }

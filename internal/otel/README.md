@@ -16,7 +16,7 @@ line.
 ```
 # make the dataset
 go run ./cmd/sumimi-gotest otel gen --out dataset \
-    --seed 20260101 --services 5 --logs 20000 --minutes 60 \
+    --seed 20260101 --services 6 --requests 4000 --minutes 60 \
     --end 1794000000000000000 --batch 5000 --max-bytes 1500000
 
 # send it
@@ -37,13 +37,105 @@ optional — without it the range ends now — but **a test that wants the same
 bytes twice has to say it**, because the clock is the one thing the seed
 does not fix.
 
+**`--requests` is the unit** ⇒ ⇒ — the number of customer requests, not the
+number of records ⇒ ⇒ ⇒ — because the records follow from the requests, one
+per hop of each one ⇒ ⇒ ⇒ ⇒.
+
+## The shape of the dataset
+
+### The shop and its calls
+
+The catalogue is a shop: a storefront, a gateway behind it, a checkout that
+charges, a payment that talks to the bank, a worker that writes the ledger,
+a search that reads the index, a stockroom and a notice board. **Every
+service says which services it calls and how often** ⇒ ⇒ — the probabilities
+are per thousand of the requests that arrive there ⇒ ⇒ ⇒.
+
+```
+web-frontend  →  edge-gateway
+edge-gateway  →  search-service          (a browse)
+edge-gateway  →  checkout-api            (a checkout)
+checkout-api  →  inventory-service
+checkout-api  →  payment-gateway
+checkout-api  →  order-worker
+checkout-api  →  notification-service
+```
+
+The graph is in the manifest, so a test can read it instead of counting the
+records.
+
+### A request is a trace
+
+**One request is one trace** ⇒ ⇒ — the customer's action, the route it came
+in on, the customer it is for, the order it belongs to, and what happened to
+it ⇒ ⇒ ⇒.
+
+⇒ ⇒ **The call graph makes the chain** ⇒ ⇒ — the request walks the calls,
+and every hop is a log record: the same trace id, its own span id, and the
+parent's span id in the `span.parent_span_id` attribute ⇒ ⇒ ⇒.
+
+⇒ ⇒ **The records are in the order the work happened** ⇒ ⇒ — the entry is
+the oldest, the deepest is the newest, and the gaps between them are the
+durations ⇒ ⇒ ⇒.
+
+⇒ ⇒ **Some traces are one hop long** ⇒ ⇒ — a request served from the edge
+cache, one the customer abandoned, one the gateway rejected ⇒ ⇒ ⇒.
+
+⇒ ⇒ **The outcome decides the whole chain** ⇒ ⇒ — a success is `INFO` with
+a 200 all the way down; a timeout is `WARN` with a 504 at the slow hop; a
+failure is `ERROR` (or `FATAL`) with a 500 where it broke ⇒ ⇒ ⇒.
+
+⇒ ⇒ **A failure is inherited** ⇒ ⇒ — the hops above it say 503 and `ERROR`
+too, because a dependency that is down shows up in every service above it ⇒
+⇒ ⇒ ⇒.
+
+### The bones and the skin
+
+`state`, `state_from`, `state_to` and `comment` are a lifecycle read across
+the chain: `received` at the storefront, `routed` at the gateway, `placed`
+at the checkout, `reserved`, `paid`, `fulfilled`, `notified`. **A record's
+`state_from` is the state of the record before it in the chain**, and its
+`state_to` is the state of the record after it.
+
+### The metrics follow the requests
+
+The metrics are not drawn beside the logs — they are computed from them.
+**One point per collection interval (a minute) per service** ⇒ ⇒ — and the
+distribution of the points is the distribution of the requests that service
+handled in that minute ⇒ ⇒ ⇒.
+
+| metric | kind | what it is |
+| --- | --- | --- |
+| `http.server.duration` | histogram | the durations the service took, with the buckets |
+| `rpc.server.duration` | exponential histogram | the calls the service served, on the time it spent on them |
+| `queue.depth` | gauge | the waiting — it follows the latency |
+| `process.cpu.time` | sum | the CPU time, monotonic and cumulative, its rate following the load |
+| `process.memory.usage` | gauge | a load-following baseline and the slow saw-tooth of the collector's cycle |
+| `http.server.request.duration` | summary | the quantiles a dashboard asks for |
+
+### The day and the fleet
+
+**The traffic is not even over the day** ⇒ ⇒ — a table of multipliers by the
+hour of the day (UTC), so a busy hour has more of it than a quiet one ⇒ ⇒ ⇒.
+
+**The fleet churns** ⇒ ⇒ — a deployment rolls every ten minutes, the pods
+are replaced, the replica count goes up and down with the load, and the node
+a pod runs on changes with the pod ⇒ ⇒ ⇒ — so `k8s.pod.name` and
+`service.instance.id` both change over a long window ⇒ ⇒ ⇒ ⇒.
+
+### The trace ids
+
+Most records carry a trace id; the ones that do not are the background
+records — a health check, a scheduled job, a periodic task — which have no
+request to be part of.
+
 ## The files
 
 | file | what it holds |
 | --- | --- |
 | `logs-NNN.json` | an OTLP logs request — `resourceLogs` → `scopeLogs` → `logRecords` |
 | `metrics-NNN.json` | an OTLP metrics request — `resourceMetrics` → `scopeMetrics` → `metrics` |
-| `manifest.json` | the counts per file and in total, the parameters, and the error burst's window |
+| `manifest.json` | the counts per file and in total, the parameters, the traces, the call graph and the error burst's window |
 
 The manifest is what makes the dataset assertable: a test reads the counts
 from it instead of counting the records itself.
@@ -67,15 +159,15 @@ with `SUMIMI_MAX_BODY_BYTES` to match** ⇒ ⇒ ⇒ ⇒ ⇒ ⇒ ⇒ ⇒ ⇒ ⇒ 
 
 ## What it exercises on the server side
 
-- **The resource projection** — every service instance carries `service.*`,
-  `host.*`, `container.*`, `cloud.*` and `process.*`, the well-known
-  attributes the server types into `otel_service`, `otel_host`,
-  `otel_container`, `otel_cloud` and `otel_process`.
+- **The resource projection** — every pod carries `service.*`, `host.*`,
+  `container.*`, `cloud.*` and `process.*`, the well-known attributes the
+  server types into `otel_service`, `otel_host`, `otel_container`,
+  `otel_cloud` and `otel_process`.
 - **The three attribute maps** — the text map, the number map
   (`http.status_code`, `process.pid`) and the dates that are not there yet.
-- **The state machine's bones and its skin** — a fifth of the records carry
-  `state`, `state_from`, `state_to` and `comment`, which the server lifts
-  into their own columns.
+- **The state machine's bones and its skin** — the records of a request
+  carry `state`, `state_from`, `state_to` and `comment`, which the server
+  lifts into their own columns.
 - **All five metric kinds** — `gauge` (`queue.depth`, `process.memory.usage`),
   `sum` (`process.cpu.time`, monotonic and cumulative), `histogram`
   (`http.server.duration`), `exponentialHistogram` (`rpc.server.duration`) and
@@ -83,12 +175,17 @@ with `SUMIMI_MAX_BODY_BYTES` to match** ⇒ ⇒ ⇒ ⇒ ⇒ ⇒ ⇒ ⇒ ⇒ ⇒ 
   attributes, so the metric→attribute path has something to project.
 - **Time and severity filtering** — the records span the whole range, and one
   service fails hard inside the burst window the manifest names.
-- **The trace columns** — a third of the records carry a 16-byte trace id and
-  an 8-byte span id, base64 on the wire as OTLP wants them.
+- **The trace columns** — most records carry a 16-byte trace id and an 8-byte
+  span id, base64 on the wire as OTLP wants them, and the parent span id in
+  an attribute.
 
 ## The determinism
 
 The generator is `rand.New(rand.NewSource(seed))` — a local generator, never
 the package's own functions, which are seeded by the clock. The same seed
 and the same parameters give byte-identical files; another seed gives other
-bytes. The tests in `otel_test.go` check exactly that.
+bytes. The tests in `otel_test.go` and `dataset_test.go` check exactly that.
+
+⇒ ⇒ **The draw order is fixed** ⇒ ⇒ — the requests are made first, in a
+fixed order, and the records and the metrics are made from them afterwards ⇒
+⇒ ⇒ — so the bytes do not depend on how the records were put together ⇒ ⇒ ⇒ ⇒.

@@ -139,15 +139,19 @@ type Histogram struct {
 }
 
 // HistogramPoint: one point of a histogram.
+//
+// ⇒ ⇒ **The count and the buckets are 64-bit** ⇒ ⇒ — and the OTLP JSON
+// encoding writes those as strings ⇒ ⇒ ⇒ — so they are strings here too ⇒
+// ⇒ ⇒ ⇒.
 type HistogramPoint struct {
 	Attributes        []KeyValue `json:"attributes,omitempty"`
 	TimeUnixNano      string     `json:"timeUnixNano,omitempty"`
 	StartTimeUnixNano string     `json:"startTimeUnixNano,omitempty"`
-	Count             *uint64    `json:"count,omitempty"`
+	Count             *string    `json:"count,omitempty"`
 	Sum               *float64   `json:"sum,omitempty"`
 	Min               *float64   `json:"min,omitempty"`
 	Max               *float64   `json:"max,omitempty"`
-	BucketCounts      []uint64   `json:"bucketCounts,omitempty"`
+	BucketCounts      []string   `json:"bucketCounts,omitempty"`
 	ExplicitBounds    []float64  `json:"explicitBounds,omitempty"`
 }
 
@@ -158,16 +162,20 @@ type ExponentialHistogram struct {
 }
 
 // ExponentialPoint: one point of an exponential histogram.
+//
+// ⇒ ⇒ **The count and the zero count are 64-bit** ⇒ ⇒ — and the OTLP JSON
+// encoding writes those as strings ⇒ ⇒ ⇒ — so they are strings here too ⇒
+// ⇒ ⇒ ⇒.
 type ExponentialPoint struct {
 	Attributes        []KeyValue `json:"attributes,omitempty"`
 	TimeUnixNano      string     `json:"timeUnixNano,omitempty"`
 	StartTimeUnixNano string     `json:"startTimeUnixNano,omitempty"`
-	Count             *uint64    `json:"count,omitempty"`
+	Count             *string    `json:"count,omitempty"`
 	Sum               *float64   `json:"sum,omitempty"`
 	Min               *float64   `json:"min,omitempty"`
 	Max               *float64   `json:"max,omitempty"`
 	Scale             *int32     `json:"scale,omitempty"`
-	ZeroCount         *uint64    `json:"zeroCount,omitempty"`
+	ZeroCount         *string    `json:"zeroCount,omitempty"`
 	Positive          *Buckets   `json:"positive,omitempty"`
 	Negative          *Buckets   `json:"negative,omitempty"`
 }
@@ -184,11 +192,14 @@ type Summary struct {
 }
 
 // SummaryPoint: one point of a summary.
+//
+// ⇒ ⇒ **The count is 64-bit** ⇒ ⇒ — and the OTLP JSON encoding writes it as
+// a string ⇒ ⇒ ⇒ — so it is a string here too ⇒ ⇒ ⇒ ⇒.
 type SummaryPoint struct {
 	Attributes        []KeyValue      `json:"attributes,omitempty"`
 	TimeUnixNano      string          `json:"timeUnixNano,omitempty"`
 	StartTimeUnixNano string          `json:"startTimeUnixNano,omitempty"`
-	Count             *uint64         `json:"count,omitempty"`
+	Count             *string         `json:"count,omitempty"`
 	Sum               *float64        `json:"sum,omitempty"`
 	QuantileValues    []QuantileValue `json:"quantileValues,omitempty"`
 }
@@ -266,6 +277,10 @@ func Number(key string, number int64) KeyValue { return Attribute(key, IntValue(
 // **It travels with the files** ⇒ ⇒ — so a test can assert the exact numbers
 // without counting the records itself ⇒ ⇒ ⇒ — and a sender knows what it is
 // about to send ⇒ ⇒ ⇒ ⇒.
+//
+// ⇒ ⇒ **The shape of the manifest is the contract** ⇒ ⇒ — a test reads it and
+// says what the dataset holds ⇒ ⇒ ⇒ — so the numbers of the requests, the
+// traces and the hops are in it ⇒ ⇒ ⇒ ⇒.
 type Manifest struct {
 	// The version of the manifest's own shape.
 	Version int `json:"version"`
@@ -277,13 +292,17 @@ type Manifest struct {
 	Files []File `json:"files"`
 	// The totals.
 	Totals Totals `json:"totals"`
+	// The traces — how many there are and how long they are.
+	Traces Traces `json:"traces"`
+	// The call graph — what calls what, and how often.
+	Graph []Edge `json:"graph"`
 }
 
 // Params: the knobs the dataset was made with.
 type Params struct {
 	Seed        uint64 `json:"seed"`
 	Services    int    `json:"services"`
-	Logs        int    `json:"logs"`
+	Requests    int    `json:"requests"`
 	Minutes     int    `json:"minutes"`
 	EndUnixNano int64  `json:"endUnixNano"`
 	Batch       int    `json:"batch"`
@@ -314,4 +333,32 @@ type Totals struct {
 	Files        int `json:"files"`
 	LogRecords   int `json:"logRecords"`
 	MetricPoints int `json:"metricPoints"`
+	// How many requests there were.
+	Requests int `json:"requests"`
+	// How many records carry a trace id.
+	TracedRecords int `json:"tracedRecords"`
+	// How many records do not — the ones a service logs outside a request.
+	UntracedRecords int `json:"untracedRecords"`
+}
+
+// Traces: what the traces of the dataset look like.
+type Traces struct {
+	// How many traces there are.
+	Count int `json:"count"`
+	// How many hops the traces have — "1" is a trace of one hop.
+	Hops map[string]int `json:"hops"`
+	// The median number of hops in a trace.
+	MedianHops float64 `json:"medianHops"`
+	// The longest trace, in hops.
+	MaxHops int `json:"maxHops"`
+}
+
+// Edge: one call of the call graph.
+type Edge struct {
+	// The service that makes the call.
+	From string `json:"from"`
+	// The service that is called.
+	To string `json:"to"`
+	// How often, per thousand of the requests that arrive.
+	Probability int `json:"probability"`
 }

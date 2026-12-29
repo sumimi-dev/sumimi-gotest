@@ -77,7 +77,7 @@ func usage() {
   sweep  --host 127.0.0.1 --port 3000 --rates 5000,10000,20000 --out report.md
   axes   --binary ./sumimi --backends duckdb,sqlite --days 1095 --out axes.md
   corpus --version v1 --out corpus
-  otel   gen --out dataset --seed 1 --services 5 --logs 20000 --minutes 60
+  otel   gen --out dataset --seed 1 --services 6 --requests 4000 --minutes 60
   otel   send --dir dataset --url http://127.0.0.1:3000 --token TOKEN
   otel   bench --dir dataset --url http://127.0.0.1:3000 --token TOKEN
 
@@ -442,7 +442,7 @@ func otelGenCommand(arguments []string) {
 	out := flags.String("out", "otel-dataset", "the directory the dataset goes into")
 	seed := flags.Uint64("seed", otel.DefaultConfig().Seed, "the seed of the generator")
 	services := flags.Int("services", otel.DefaultConfig().Services, "how many services the dataset has")
-	logs := flags.Int("logs", otel.DefaultConfig().Logs, "how many log records the dataset has")
+	requests := flags.Int("requests", otel.DefaultConfig().Requests, "how many customer requests the dataset has")
 	minutes := flags.Int("minutes", otel.DefaultConfig().Minutes, "how many minutes the dataset spans")
 	end := flags.Int64("end", 0, "the end of the range, in nanoseconds since the epoch (0: now)")
 	batch := flags.Int("batch", otel.DefaultConfig().Batch, "how many records go into one file")
@@ -452,7 +452,7 @@ func otelGenCommand(arguments []string) {
 	dataset, err := otel.Generate(otel.Config{
 		Seed:     *seed,
 		Services: *services,
-		Logs:     *logs,
+		Requests: *requests,
 		Minutes:  *minutes,
 		End:      *end,
 		Batch:    *batch,
@@ -467,8 +467,11 @@ func otelGenCommand(arguments []string) {
 
 	fmt.Printf("the dataset:    %s\n", *out)
 	fmt.Printf("the services:   %d\n", dataset.Manifest.Params.Services)
+	fmt.Printf("the requests:   %s\n", group(int64(dataset.Manifest.Totals.Requests)))
 	fmt.Printf("the records:    %s log records, %s metric points\n",
 		group(int64(dataset.Manifest.Totals.LogRecords)), group(int64(dataset.Manifest.Totals.MetricPoints)))
+	fmt.Printf("the traces:     %s, the median one is %d hops\n",
+		group(int64(dataset.Manifest.Traces.Count)), int(dataset.Manifest.Traces.MedianHops))
 	fmt.Printf("the files:      %d\n", dataset.Manifest.Totals.Files)
 	fmt.Printf("the range:      %s → %s\n",
 		time.Unix(0, dataset.Manifest.Params.EndUnixNano-int64(dataset.Manifest.Params.Minutes)*60*int64(time.Second)).UTC().Format(time.RFC3339),

@@ -1,12 +1,12 @@
 package otel
 
 import (
-	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"math/rand"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"time"
 )
@@ -24,8 +24,12 @@ type Config struct {
 	Seed uint64
 	// How many services the dataset has.
 	Services int
-	// How many log records the dataset has in all.
-	Logs int
+	// How many customer requests the dataset has.
+	//
+	// **The requests are the unit** ⇒ ⇒ — the records follow from them, one
+	// per hop of each request ⇒ ⇒ ⇒ — so this number says how much traffic
+	// the shop had ⇒ ⇒ ⇒ ⇒.
+	Requests int
 	// How many minutes the dataset spans.
 	Minutes int
 	// The end of the range, in nanoseconds since the epoch.
@@ -45,13 +49,13 @@ type Config struct {
 
 // DefaultConfig: the dataset a run makes when nothing is said.
 //
-// **Five services and an hour of them** ⇒ ⇒ — enough to fill a page and to
+// **Six services and an hour of them** ⇒ ⇒ — enough to fill a page and to
 // have something to filter by, small enough to write in a second ⇒ ⇒ ⇒.
 func DefaultConfig() Config {
 	return Config{
 		Seed:     20260101,
-		Services: 5,
-		Logs:     20000,
+		Services: 6,
+		Requests: 4000,
 		Minutes:  60,
 		End:      0,
 		Batch:    5000,
@@ -68,8 +72,8 @@ func (c Config) withDefaults() Config {
 	if c.Services <= 0 {
 		c.Services = defaults.Services
 	}
-	if c.Logs <= 0 {
-		c.Logs = defaults.Logs
+	if c.Requests <= 0 {
+		c.Requests = defaults.Requests
 	}
 	if c.Minutes <= 0 {
 		c.Minutes = defaults.Minutes
@@ -112,27 +116,23 @@ func Generate(config Config) (*Dataset, error) {
 	// on every machine ⇒ ⇒ ⇒ ⇒.
 	rng := rand.New(rand.NewSource(int64(config.Seed)))
 
+	services := catalog[:config.Services]
 	span := int64(config.Minutes) * 60 * int64(time.Second)
 	start := config.End - span
-
-	services := catalog[:config.Services]
 	burst := burstWindow(config, services)
 
-	records := make([][]LogRecord, len(services))
-	for index, service := range services {
-		records[index] = makeRecords(rng, service, config, start, span, burst, index, len(services))
-	}
-
-	metrics := make([][]Metric, len(services))
-	for index, service := range services {
-		metrics[index] = makeMetrics(rng, service, start, span, burst)
-	}
+	// ⇒ ⇒ **The requests come first** ⇒ ⇒ — the records and the metrics are
+	// made from them, so the draws happen in one order ⇒ ⇒ ⇒ ⇒.
+	requests := buildRequests(rng, config, services, start, config.End, burst)
+	fleet := buildFleet(services, start, span)
+	groups := buildRecords(rng, requests, services, fleet, start, config.End)
+	metrics := makeMetrics(requests, services, start, config.End)
 
 	dataset := &Dataset{
-		Logs:    batchLogs(services, records, config.Batch, config.MaxBytes),
+		Logs:    batchLogs(groups, services, config.Batch, config.MaxBytes),
 		Metrics: batchMetrics(services, metrics, config.Batch, config.MaxBytes),
 	}
-	dataset.Manifest = manifestOf(dataset, config, burst)
+	dataset.Manifest = manifestOf(dataset, config, services, requests, groups, burst)
 	return dataset, nil
 }
 
@@ -144,7 +144,7 @@ func Generate(config Config) (*Dataset, error) {
 //
 // ⇒ ⇒ **The burst is the second service of the dataset** ⇒ ⇒ — not always
 // the same one, because the number of services is a knob ⇒ ⇒ ⇒ — and the
-// second is the one with the most traffic after the first ⇒ ⇒ ⇒ ⇒.
+// second is the one every request passes through ⇒ ⇒ ⇒ ⇒.
 func burstWindow(config Config, services []serviceTemplate) Burst {
 	span := int64(config.Minutes) * 60 * int64(time.Second)
 	service := services[min(1, len(services)-1)]
@@ -195,112 +195,31 @@ func writeJSON(path string, value any) error {
 	return os.WriteFile(path, encoded, 0o644)
 }
 
-// manifestOf: what the dataset says about itself.
-func manifestOf(dataset *Dataset, config Config, burst Burst) Manifest {
-	manifest := Manifest{
-		Version: 1,
-		Params: Params{
-			Seed:        config.Seed,
-			Services:    config.Services,
-			Logs:        config.Logs,
-			Minutes:     config.Minutes,
-			EndUnixNano: config.End,
-			Batch:       config.Batch,
-			MaxBytes:    config.MaxBytes,
-		},
-		Burst: burst,
-	}
-	for index, batch := range dataset.Logs {
-		count := 0
-		for _, group := range batch.ResourceLogs {
-			for _, scope := range group.ScopeLogs {
-				count += len(scope.LogRecords)
-			}
-		}
-		manifest.Files = append(manifest.Files, File{
-			Name:    fmt.Sprintf("logs-%03d.json", index),
-			Kind:    "logs",
-			Records: count,
-		})
-		manifest.Totals.LogRecords += count
-	}
-	for index, batch := range dataset.Metrics {
-		count := 0
-		for _, group := range batch.ResourceMetrics {
-			for _, scope := range group.ScopeMetrics {
-				for _, metric := range scope.Metrics {
-					count += metricPointCount(metric)
-				}
-			}
-		}
-		manifest.Files = append(manifest.Files, File{
-			Name:   fmt.Sprintf("metrics-%03d.json", index),
-			Kind:   "metrics",
-			Points: count,
-		})
-		manifest.Totals.MetricPoints += count
-	}
-	manifest.Totals.Files = len(manifest.Files)
-	return manifest
-}
-
-// metricPointCount: how many points a metric carries.
-func metricPointCount(metric Metric) int {
-	count := 0
-	if metric.Gauge != nil {
-		count += len(metric.Gauge.DataPoints)
-	}
-	if metric.Sum != nil {
-		count += len(metric.Sum.DataPoints)
-	}
-	if metric.Histogram != nil {
-		count += len(metric.Histogram.DataPoints)
-	}
-	if metric.Exponential != nil {
-		count += len(metric.Exponential.DataPoints)
-	}
-	if metric.Summary != nil {
-		count += len(metric.Summary.DataPoints)
-	}
-	return count
-}
-
-// LoadManifest: the manifest of a dataset on the disk.
-func LoadManifest(dir string) (*Manifest, error) {
-	encoded, err := os.ReadFile(filepath.Join(dir, "manifest.json"))
-	if err != nil {
-		return nil, err
-	}
-	var manifest Manifest
-	if err := json.Unmarshal(encoded, &manifest); err != nil {
-		return nil, fmt.Errorf("the manifest is not JSON: %w", err)
-	}
-	return &manifest, nil
-}
-
-// batchLogs: the records of every service, cut into files.
+// batchLogs: the records of every pod, cut into files.
 //
-// **A service's records may be split** ⇒ ⇒ — a file that is too big is a
+// ⇒ ⇒ **A pod's records may be split** ⇒ ⇒ — a file that is too big is a
 // file the server refuses ⇒ ⇒ (measured: one service's 5 266 records are
 // 4.5 MB, and the server's limit is 2 MB) ⇒ ⇒ ⇒ — and a split is what a
 // collector does too: the same resource, in another batch ⇒ ⇒ ⇒ ⇒.
 //
 // ⇒ ⇒ **The two limits are the count and the bytes** ⇒ ⇒ — the count is
 // what a person says ⇒ ⇒ and the bytes are what the server says ⇒ ⇒ ⇒ ⇒.
-func batchLogs(services []serviceTemplate, records [][]LogRecord, batch, maxBytes int) []ExportLogsRequest {
+func batchLogs(groups []logGroup, services []serviceTemplate, batch, maxBytes int) []ExportLogsRequest {
 	var out []ExportLogsRequest
 	current := ExportLogsRequest{}
 	size := sizeOfEmptyLogs
-	for index, service := range services {
-		for _, chunk := range chunksOfRecords(records[index], batch, maxBytes) {
-			group := ResourceLogs{
-				Resource: resourceOf(service),
+	for _, group := range groups {
+		resource := resourceOf(serviceByName(services, group.service), group.pod)
+		scope := scopeOf(group.service)
+		for _, chunk := range chunksOfRecords(group.records, batch, maxBytes) {
+			entry := ResourceLogs{
+				Resource: resource,
 				ScopeLogs: []ScopeLogs{{
-					Scope:      scopeOf(service),
+					Scope:      scope,
 					LogRecords: chunk,
 				}},
 			}
-			cost := sizeOfLogsGroup(group)
+			cost := sizeOfLogsGroup(entry)
 			if len(current.ResourceLogs) > 0 {
 				cost++ // the comma between the entries
 			}
@@ -308,9 +227,9 @@ func batchLogs(services []serviceTemplate, records [][]LogRecord, batch, maxByte
 				out = append(out, current)
 				current = ExportLogsRequest{}
 				size = sizeOfEmptyLogs
-				cost = sizeOfLogsGroup(group)
+				cost = sizeOfLogsGroup(entry)
 			}
-			current.ResourceLogs = append(current.ResourceLogs, group)
+			current.ResourceLogs = append(current.ResourceLogs, entry)
 			size += cost
 		}
 	}
@@ -322,7 +241,7 @@ func batchLogs(services []serviceTemplate, records [][]LogRecord, batch, maxByte
 
 // batchMetrics: the metrics of every service, cut into files.
 //
-// **A metric is never split** ⇒ ⇒ — a histogram's buckets belong to its
+// ⇒ ⇒ **A metric is never split** ⇒ ⇒ — a histogram's buckets belong to its
 // points ⇒ ⇒ ⇒ — so a file is closed before a metric would cross the
 // limit ⇒ ⇒ ⇒ ⇒.
 func batchMetrics(services []serviceTemplate, metrics [][]Metric, batch, maxBytes int) []ExportMetricsRequest {
@@ -331,15 +250,18 @@ func batchMetrics(services []serviceTemplate, metrics [][]Metric, batch, maxByte
 	size := sizeOfEmptyMetrics
 	count := 0
 	for index, service := range services {
+		// ⇒ ⇒ **The metrics are the service's own** ⇒ ⇒ — a histogram of
+		// the whole service, not of one pod ⇒ ⇒ ⇒.
+		resource := resourceOf(service, pod{})
 		for _, metric := range metrics[index] {
-			group := ResourceMetrics{
-				Resource: resourceOf(service),
+			entry := ResourceMetrics{
+				Resource: resource,
 				ScopeMetrics: []ScopeMetrics{{
-					Scope:   scopeOf(service),
+					Scope:   scopeOf(service.name),
 					Metrics: []Metric{metric},
 				}},
 			}
-			cost := sizeOfMetricsGroup(group)
+			cost := sizeOfMetricsGroup(entry)
 			if len(current.ResourceMetrics) > 0 {
 				cost++ // the comma between the entries
 			}
@@ -349,9 +271,9 @@ func batchMetrics(services []serviceTemplate, metrics [][]Metric, batch, maxByte
 				current = ExportMetricsRequest{}
 				size = sizeOfEmptyMetrics
 				count = 0
-				cost = sizeOfMetricsGroup(group)
+				cost = sizeOfMetricsGroup(entry)
 			}
-			current.ResourceMetrics = append(current.ResourceMetrics, group)
+			current.ResourceMetrics = append(current.ResourceMetrics, entry)
 			size += cost
 			count += points
 		}
@@ -362,9 +284,9 @@ func batchMetrics(services []serviceTemplate, metrics [][]Metric, batch, maxByte
 	return out
 }
 
-// chunksOfRecords: a service's records, cut into pieces.
+// chunksOfRecords: a pod's records, cut into pieces.
 //
-// **The two limits again** ⇒ ⇒ — the count and the bytes ⇒ ⇒ ⇒ — and a
+// ⇒ ⇒ **The two limits again** ⇒ ⇒ — the count and the bytes ⇒ ⇒ ⇒ — and a
 // record that is on its own bigger than the limit is a piece of its own ⇒ ⇒
 // (the server will refuse it, and that is the server's answer) ⇒ ⇒ ⇒ ⇒.
 func chunksOfRecords(records []LogRecord, batch, maxBytes int) [][]LogRecord {
@@ -423,119 +345,232 @@ func sizeOfMetricsGroup(group ResourceMetrics) int {
 	return len(encoded)
 }
 
-// metricPoints: how many points a list of metrics carries.
-func metricPoints(metrics []Metric) int {
+// metricPointCount: how many points a metric carries.
+func metricPointCount(metric Metric) int {
 	count := 0
-	for _, metric := range metrics {
-		count += metricPointCount(metric)
+	if metric.Gauge != nil {
+		count += len(metric.Gauge.DataPoints)
+	}
+	if metric.Sum != nil {
+		count += len(metric.Sum.DataPoints)
+	}
+	if metric.Histogram != nil {
+		count += len(metric.Histogram.DataPoints)
+	}
+	if metric.Exponential != nil {
+		count += len(metric.Exponential.DataPoints)
+	}
+	if metric.Summary != nil {
+		count += len(metric.Summary.DataPoints)
 	}
 	return count
 }
 
-// resourceOf: the resource of a service — **all five kinds of attributes**.
+// resourceOf: the resource of a pod.
 //
-// **The names are the semantic conventions' own** ⇒ ⇒ — `host.name`,
-// `cloud.provider`, `process.pid` ⇒ ⇒ ⇒ — because that is what the server
-// types into its own columns ⇒ ⇒ ⇒ ⇒ — so the dataset exercises the
-// projection and not only the maps ⇒ ⇒ ⇒ ⇒ ⇒.
-func resourceOf(service serviceTemplate) *Resource {
+// **The names are the semantic conventions'** ⇒ ⇒ — `service.name`,
+// `host.name`, `container.id`, `cloud.provider`, `process.pid` ⇒ ⇒ ⇒ — and
+// the values are the pod's own ⇒ ⇒ ⇒ — because a resource is the thing
+// the telemetry is about, and a pod is a thing ⇒ ⇒ ⇒ ⇒.
+func resourceOf(service serviceTemplate, pod pod) *Resource {
+	instance := service.instance
+	host := service.hosts[0]
+	container := service.container
+	pid := int64(service.process.pid)
+	if pod.name != "" {
+		instance = pod.instance
+		host = pod.host
+		container.id = pod.container
+		pid = int64(pod.pid)
+	}
 	attributes := []KeyValue{
 		Text("service.name", service.name),
 		Text("service.namespace", service.namespace),
 		Text("service.version", service.version),
-		Text("service.instance.id", service.instance),
+		Text("service.instance.id", instance),
 
-		Text("host.id", service.host.id),
-		Text("host.name", service.host.name),
-		Text("host.type", service.host.kind),
-		Text("host.arch", service.host.arch),
-		Text("host.os.name", service.host.osName),
-		Text("host.os.type", service.host.osType),
-		Text("host.os.version", service.host.osVersion),
+		Text("host.id", host.id),
+		Text("host.name", host.name),
+		Text("host.type", host.kind),
+		Text("host.arch", host.arch),
+		Text("host.os.name", host.osName),
+		Text("host.os.type", host.osType),
+		Text("host.os.version", host.osVersion),
 
-		Text("container.id", service.container.id),
-		Text("container.name", service.container.name),
-		Text("container.image.name", service.container.image),
-		Text("container.image.tags", service.container.tags),
-		Text("container.runtime", service.container.runtime),
+		Text("container.id", container.id),
+		Text("container.name", container.name),
+		Text("container.image.name", container.image),
+		Text("container.image.tags", container.tags),
+		Text("container.runtime", container.runtime),
 
 		Text("cloud.provider", service.cloud.provider),
 		Text("cloud.account.id", service.cloud.account),
 		Text("cloud.region", service.cloud.region),
 		Text("cloud.availability_zone", service.cloud.zone),
 
-		Number("process.pid", int64(service.process.pid)),
+		Number("process.pid", pid),
 		Text("process.executable.name", service.process.executable),
 		Text("process.command_line", service.process.commandLine),
 		Text("process.runtime.name", service.process.runtime),
 		Text("process.runtime.version", service.process.runtimeVersion),
+	}
+	if pod.name != "" {
+		// ⇒ ⇒ **The pod's name** ⇒ ⇒ — it changes when the deployment rolls
+		// ⇒ ⇒ ⇒ — so a reader can see the fleet churn ⇒ ⇒ ⇒ ⇒.
+		attributes = append(attributes, Text("k8s.pod.name", pod.name))
 	}
 	return &Resource{Attributes: attributes, SchemaURL: "https://opentelemetry.io/schemas/1.26.0"}
 }
 
 // scopeOf: the scope of a service — the instrumentation that made the
 // records.
-func scopeOf(service serviceTemplate) *Scope {
+func scopeOf(service string) *Scope {
 	return &Scope{
-		Name:    "sumimi-gotest/" + service.name,
-		Version: service.version,
+		Name:    "sumimi-gotest/" + service,
+		Version: "1.0.0",
 	}
 }
 
-// recordAttributes: the attributes of a record.
-//
-// **The status is a number and the rest is text** ⇒ ⇒ — because that is
-// what the server's two maps are for ⇒ ⇒ ⇒ — and `user.id` is one of many
-// users, so the map grows ⇒ ⇒ ⇒ ⇒.
-func recordAttributes(service serviceTemplate, picked route, status int, milliseconds int, userID string, pod string) []KeyValue {
-	attributes := []KeyValue{
-		Text("http.method", picked.method),
-		Text("http.route", picked.path),
-		Number("http.status_code", int64(status)),
-		Text("http.target", picked.path+"?t="+strconv.Itoa(milliseconds)),
-		Text("user.id", userID),
-		Text("deployment.environment", service.environment),
-		Text("k8s.pod.name", pod),
-		Text("k8s.namespace.name", service.namespace),
-		Text("thread.name", service.thread),
+// manifestOf: what the dataset says about itself.
+func manifestOf(dataset *Dataset, config Config, services []serviceTemplate, requests []request, groups []logGroup, burst Burst) Manifest {
+	manifest := Manifest{
+		Version: 2,
+		Params: Params{
+			Seed:        config.Seed,
+			Services:    config.Services,
+			Requests:    config.Requests,
+			Minutes:     config.Minutes,
+			EndUnixNano: config.End,
+			Batch:       config.Batch,
+			MaxBytes:    config.MaxBytes,
+		},
+		Burst: burst,
+		Graph: graphOf(services),
 	}
-	if service.database != "" {
-		attributes = append(attributes, Text("db.system", service.database))
+
+	traced := 0
+	untraced := 0
+	for _, group := range groups {
+		for _, record := range group.records {
+			if record.TraceID == "" {
+				untraced++
+				continue
+			}
+			traced++
+		}
 	}
-	return attributes
+	manifest.Totals.TracedRecords = traced
+	manifest.Totals.UntracedRecords = untraced
+	manifest.Totals.Requests = len(requests)
+
+	// ⇒ ⇒ **The traces say how deep they go** ⇒ ⇒ — the hops of a trace, the
+	// median of them and the longest ⇒ ⇒ ⇒ ⇒.
+	hops := map[string]int{}
+	depths := make([]int, 0, len(requests))
+	for _, request := range requests {
+		depth := len(request.hops)
+		depths = append(depths, depth)
+		hops[strconv.Itoa(depth)]++
+	}
+	sort.Ints(depths)
+	manifest.Traces = Traces{
+		Count:      len(requests),
+		Hops:       hops,
+		MedianHops: medianOf(depths),
+		MaxHops:    maxOf(depths),
+	}
+
+	for index, batch := range dataset.Logs {
+		count := 0
+		for _, group := range batch.ResourceLogs {
+			for _, scope := range group.ScopeLogs {
+				count += len(scope.LogRecords)
+			}
+		}
+		manifest.Files = append(manifest.Files, File{
+			Name:    fmt.Sprintf("logs-%03d.json", index),
+			Kind:    "logs",
+			Records: count,
+		})
+		manifest.Totals.LogRecords += count
+	}
+	for index, batch := range dataset.Metrics {
+		count := 0
+		for _, group := range batch.ResourceMetrics {
+			for _, scope := range group.ScopeMetrics {
+				for _, metric := range scope.Metrics {
+					count += metricPointCount(metric)
+				}
+			}
+		}
+		manifest.Files = append(manifest.Files, File{
+			Name:   fmt.Sprintf("metrics-%03d.json", index),
+			Kind:   "metrics",
+			Points: count,
+		})
+		manifest.Totals.MetricPoints += count
+	}
+	manifest.Totals.Files = len(manifest.Files)
+	return manifest
 }
 
-// stateAttributes: the state machine's bones and its skin.
-//
-// **A record that has one carries the whole set** ⇒ ⇒ — the state it is
-// about, the one it came from, the one it went to, and what a person says
-// about it ⇒ ⇒ ⇒ — because the server lifts all four into their own
-// columns ⇒ ⇒ ⇒ ⇒.
-func stateAttributes(rng *rand.Rand, service serviceTemplate) []KeyValue {
-	if len(service.states) < 2 {
-		return nil
+// graphOf: the call graph of the dataset — who calls whom, and how often.
+func graphOf(services []serviceTemplate) []Edge {
+	var out []Edge
+	for _, service := range services {
+		seen := map[string]int{}
+		for _, call := range service.calls {
+			// ⇒ ⇒ **A call to a service that is not in the dataset** ⇒ ⇒ —
+			// it is not made, so it is not in the graph either ⇒ ⇒ ⇒ ⇒.
+			if _, there := lookupService(services, call.to); !there {
+				continue
+			}
+			seen[call.to] += call.p
+		}
+		names := make([]string, 0, len(seen))
+		for name := range seen {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		for _, name := range names {
+			out = append(out, Edge{From: service.name, To: name, Probability: seen[name]})
+		}
 	}
-	index := rng.Intn(len(service.states) - 1)
-	from := service.states[index]
-	to := service.states[index+1]
-	return []KeyValue{
-		Text("state", to),
-		Text("state_from", from),
-		Text("state_to", to),
-		Text("comment", service.comments[index%len(service.comments)]),
-	}
+	return out
 }
 
-// traceAndSpan: the ids of a trace and a span — **base64 on the wire**, the
-// protobuf's own encoding of bytes ⇒ ⇒.
-func traceAndSpan(rng *rand.Rand) (string, string) {
-	trace := make([]byte, 16)
-	span := make([]byte, 8)
-	for index := range trace {
-		trace[index] = byte(rng.Intn(256))
+// medianOf: the middle number of a list.
+func medianOf(values []int) float64 {
+	if len(values) == 0 {
+		return 0
 	}
-	for index := range span {
-		span[index] = byte(rng.Intn(256))
+	middle := len(values) / 2
+	if len(values)%2 == 1 {
+		return float64(values[middle])
 	}
-	return base64.StdEncoding.EncodeToString(trace), base64.StdEncoding.EncodeToString(span)
+	return float64(values[middle-1]+values[middle]) / 2
+}
+
+// maxOf: the largest number of a list.
+func maxOf(values []int) int {
+	largest := 0
+	for _, value := range values {
+		if value > largest {
+			largest = value
+		}
+	}
+	return largest
+}
+
+// LoadManifest: the manifest of a dataset on the disk.
+func LoadManifest(dir string) (*Manifest, error) {
+	encoded, err := os.ReadFile(filepath.Join(dir, "manifest.json"))
+	if err != nil {
+		return nil, err
+	}
+	var manifest Manifest
+	if err := json.Unmarshal(encoded, &manifest); err != nil {
+		return nil, fmt.Errorf("the manifest is not JSON: %w", err)
+	}
+	return &manifest, nil
 }
