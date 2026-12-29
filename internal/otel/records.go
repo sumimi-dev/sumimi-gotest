@@ -45,6 +45,7 @@ func buildRecords(rng *rand.Rand, requests []request, services []serviceTemplate
 		if !ok {
 			one = pod{
 				name:      service + "-unknown",
+				uid:       uuidOf(service + "/unknown"),
 				instance:  service + "-unknown",
 				container: "0000000000000000",
 				host:      services[0].hosts[0],
@@ -102,11 +103,20 @@ func recordOf(hop *hop, request request, services []serviceTemplate) LogRecord {
 	service := serviceByName(services, hop.service)
 	at := hop.at + service.clockSkew
 
+	// ⇒ ⇒ **The path and the query are the customer's own** ⇒ ⇒ — the route
+	// says what the request was for, and these say what was asked for ⇒ ⇒ ⇒.
+	path := concretePath(hop.route, &request)
+	query := queryOf(hop.route, &request)
+
 	attributes := []KeyValue{
 		Text("http.method", hop.route.method),
 		Text("http.route", hop.route.path),
 		Number("http.status_code", int64(hop.status)),
-		Text("http.target", hop.route.path),
+		Text("http.target", requestTargetOf(path, query)),
+		Text("url.path", path),
+		Text("client.address", clientAddressOf(hop, &request, services)),
+		Text("user_agent.original", userAgentOf(hop, &request, services)),
+		Text("network.protocol.version", protocolVersionOf(hop, services)),
 		Text("user.id", request.user),
 		Text("deployment.environment", service.environment),
 		Text("k8s.namespace.name", service.namespace),
@@ -117,6 +127,9 @@ func recordOf(hop *hop, request request, services []serviceTemplate) LogRecord {
 		Text("state_from", hop.stateFrom),
 		Text("state_to", hop.stateTo),
 		Text("comment", hop.comment),
+	}
+	if query != "" {
+		attributes = append(attributes, Text("url.query", query))
 	}
 	if service.database != "" {
 		attributes = append(attributes, Text("db.system", service.database))
@@ -138,14 +151,25 @@ func recordOf(hop *hop, request request, services []serviceTemplate) LogRecord {
 		Attributes:           attributes,
 		TraceID:              request.traceID,
 		SpanID:               hop.spanID,
-		Flags:                1,
+		Flags:                request.flags,
 	}
 }
 
+// The lag — **how long after the record was written the collector sees it**
+// ⇒ ⇒.
+//
+// ⇒ ⇒ **It is a few milliseconds** ⇒ ⇒ — the collector is on the same
+// network and the record is small ⇒ ⇒ ⇒ — and it is never the same twice,
+// because the collector's own work is not the same twice ⇒ ⇒ ⇒ ⇒.
+const (
+	observedLagMin = 500_000
+	observedLagMax = 9_000_000
+)
+
 // observedDelay: **how long the record took to be seen** — a few
-// milliseconds, and the same for the same hop every time.
+// milliseconds, and a different one for every record.
 func observedDelay(hop *hop) int64 {
-	return int64(hashOf(hop.spanID, "observed") % 3_000_000)
+	return observedLagMin + int64(hashOf(hop.spanID, "observed")%uint64(observedLagMax-observedLagMin))
 }
 
 // backgroundRecord: **a record a service writes when no request is around**.
@@ -159,7 +183,7 @@ func backgroundRecord(service serviceTemplate, at int64) LogRecord {
 	route := service.routes[0]
 	return LogRecord{
 		TimeUnixNano:         strconv.FormatInt(at, 10),
-		ObservedTimeUnixNano: strconv.FormatInt(at+1_000_000, 10),
+		ObservedTimeUnixNano: strconv.FormatInt(at+observedDelayOf(service, at), 10),
 		SeverityNumber:       severityNumbers["INFO"],
 		SeverityText:         "INFO",
 		Body:                 StringValue(body),
@@ -168,11 +192,23 @@ func backgroundRecord(service serviceTemplate, at int64) LogRecord {
 			Text("http.route", route.path),
 			Number("http.status_code", 200),
 			Text("http.target", route.path),
+			Text("url.path", route.path),
+			// ⇒ ⇒ **The monitor is a client of its own** ⇒ ⇒ — it comes from
+			// the node, and it says what it is ⇒ ⇒ ⇒.
+			Text("client.address", "10.0.255."+strconv.Itoa(1+int(hashOf(service.name, "probe")%254))),
+			Text("user_agent.original", "kube-probe/1.31"),
+			Text("network.protocol.version", "1.1"),
 			Text("deployment.environment", service.environment),
 			Text("k8s.namespace.name", service.namespace),
 			Text("thread.name", service.thread),
 		},
 	}
+}
+
+// observedDelayOf: **how long a background record took to be seen** — the
+// same few milliseconds, and a different one every time.
+func observedDelayOf(service serviceTemplate, at int64) int64 {
+	return observedLagMin + int64(hashOf(service.name, strconv.FormatInt(at, 10), "observed")%uint64(observedLagMax-observedLagMin))
 }
 
 // randomBytes: **a few bytes of randomness** — the ids are bytes, and the

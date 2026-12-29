@@ -42,6 +42,17 @@ var severityNumbers = map[string]int{
 	"FATAL": 21,
 }
 
+// The causes of a dependency's failure — **the words a service above the
+// break has** ⇒ ⇒.
+//
+// ⇒ ⇒ **They are about the other service** ⇒ ⇒ — a caller does not blame
+// its own code for a dependency that is down ⇒ ⇒ ⇒.
+var dependencyCauses = []string{
+	"the service below did not answer",
+	"the dependency was down",
+	"the call came back with an error",
+}
+
 // A request — **one customer's action**, from the storefront to the bank.
 //
 // **The generator makes requests, not records** ⇒ ⇒ — a record is the shadow
@@ -62,6 +73,10 @@ type request struct {
 	traceID string
 	// The same trace, in hex — the spelling the spans use.
 	traceHex string
+	// **The trace's flags** ⇒ ⇒ — the W3C trace flags, and bit 0 says the
+	// trace was sampled ⇒ ⇒ ⇒ — and every span of the trace carries the
+	// same ones ⇒ ⇒ ⇒ ⇒.
+	flags uint32
 	// The spans of the chain — the tree the instrumentation made.
 	spans []spanRecord
 	// The hops, in the order they happened.
@@ -105,11 +120,30 @@ type hop struct {
 	comment string
 	// The body of the record.
 	body string
+	// **What went wrong** ⇒ ⇒ — the words the failure is reported in ⇒ ⇒ ⇒.
+	failure string
+	// **The kind of exception** ⇒ ⇒ — what a real instrumentation would
+	// report as the type of the thing that broke ⇒ ⇒ ⇒.
+	exception string
 	// The service it called, if any.
 	callee string
 	// Whether this hop is the one where the request broke.
 	origin bool
 }
+
+// The trace flags — **the W3C ones** ⇒ ⇒ — and bit 0 is the sampled bit ⇒
+// ⇒ ⇒.
+const (
+	// The bit that says the trace was kept.
+	sampledFlag = 1
+)
+
+// The sampler — **how many traces of a thousand are dropped** ⇒ ⇒.
+//
+// ⇒ ⇒ **A few** ⇒ ⇒ — a head sampler drops the ones it does not want, and
+// a shop keeps most of what it sees ⇒ ⇒ ⇒ — and the ones it drops are still
+// written, with the sampled bit clear ⇒ ⇒ ⇒ ⇒.
+const unsampledPerMille = 30
 
 // buildRequests: **the requests of the window**, in time order.
 //
@@ -227,6 +261,14 @@ func buildRequest(rng *rand.Rand, services []serviceTemplate, at, end int64, bur
 	traceRaw := randomBytes(rng, 16)
 	out.traceID = base64.StdEncoding.EncodeToString(traceRaw)
 	out.traceHex = hex.EncodeToString(traceRaw)
+
+	// ⇒ ⇒ **The sampler decides** ⇒ ⇒ — the trace is kept, or it is dropped
+	// on the way out ⇒ ⇒ ⇒ — and every span of it says the same thing ⇒ ⇒
+	// ⇒ ⇒.
+	out.flags = sampledFlag
+	if rng.Intn(1000) < unsampledPerMille {
+		out.flags = 0
+	}
 
 	// ⇒ ⇒ **The words come before the spans** ⇒ ⇒ — the span says how it
 	// went, so the span is made after the chain knows ⇒ ⇒ ⇒.
@@ -553,10 +595,27 @@ func describe(rng *rand.Rand, services []serviceTemplate, out *request, origin i
 		service := serviceByName(services, hop.service)
 		switch {
 		case hop.origin:
-			cause := service.causes[rng.Intn(len(service.causes))]
+			// ⇒ ⇒ **The hop that broke names the exception** ⇒ ⇒ — the
+			// cause and the kind of thing that caused it go together ⇒ ⇒ ⇒.
+			pick := rng.Intn(len(service.causes))
+			cause := service.causes[pick]
+			if out.outcome == "timeout" {
+				hop.body = fill(service.timeouts[0], out, hop, "")
+				hop.exception = "TimeoutError"
+				break
+			}
 			hop.body = fill(service.failures[rng.Intn(len(service.failures))], out, hop, cause)
+			hop.exception = service.exceptions[pick]
 		case origin >= 0:
-			cause := service.causes[rng.Intn(len(service.causes))]
+			// ⇒ ⇒ **The service above the break did not break itself** ⇒ ⇒ —
+			// it is the dependency that is down ⇒ ⇒ ⇒.
+			cause := dependencyCauses[rng.Intn(len(dependencyCauses))]
+			if out.outcome == "timeout" {
+				cause = "the call did not answer in time"
+				hop.exception = "TimeoutError"
+			} else {
+				hop.exception = "ServiceUnavailableError"
+			}
 			hop.body = fill(service.upstream[rng.Intn(len(service.upstream))], out, hop, cause)
 		case hop.body == "":
 			hop.body = fill(service.bodies[rng.Intn(len(service.bodies))], out, hop, "")
@@ -565,6 +624,11 @@ func describe(rng *rand.Rand, services []serviceTemplate, out *request, origin i
 			// limit ⇒ ⇒ ⇒ — and they have their own placeholders in them ⇒
 			// ⇒ ⇒ ⇒.
 			hop.body = fill(hop.body, out, hop, "")
+		}
+		// ⇒ ⇒ **A hop that failed says what went wrong** ⇒ ⇒ — the same
+		// words the exception event and the span's status carry ⇒ ⇒ ⇒.
+		if hop.status >= 500 {
+			hop.failure = hop.body
 		}
 	}
 

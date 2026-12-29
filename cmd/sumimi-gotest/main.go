@@ -474,6 +474,12 @@ func otelGenCommand(arguments []string) {
 		group(int64(dataset.Manifest.Totals.LogRecords)), group(int64(dataset.Manifest.Totals.MetricPoints)))
 	fmt.Printf("the spans:      %s, %s of them without a log\n",
 		group(int64(dataset.Manifest.Totals.Spans)), group(int64(dataset.Manifest.Totals.SpansWithoutLog)))
+	// ⇒ ⇒ **The facts of a real collector are said out loud too** ⇒ ⇒ — the
+	// spans that broke and carry the exception, and the traces the sampler
+	// dropped ⇒ ⇒ ⇒ — so a reader of the run knows what the dataset holds
+	// without opening the manifest ⇒ ⇒ ⇒ ⇒.
+	fmt.Printf("the failures:   %s spans carry the exception, %s traces were not sampled\n",
+		group(int64(dataset.Manifest.Totals.SpansWithEvent)), group(int64(dataset.Manifest.Totals.UnsampledTraces)))
 	fmt.Printf("the traces:     %s, the median one is %d hops and %d spans\n",
 		group(int64(dataset.Manifest.Traces.Count)), int(dataset.Manifest.Traces.MedianHops),
 		int(dataset.Manifest.Traces.MedianSpans))

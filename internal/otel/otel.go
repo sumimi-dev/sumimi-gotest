@@ -120,13 +120,30 @@ type Span struct {
 	StartTimeUnixNano string     `json:"startTimeUnixNano"`
 	EndTimeUnixNano   string     `json:"endTimeUnixNano"`
 	Attributes        []KeyValue `json:"attributes,omitempty"`
+	Events            []Event    `json:"events,omitempty"`
 	Status            *Status    `json:"status,omitempty"`
 	Flags             uint32     `json:"flags,omitempty"`
+}
+
+// Event: **something that happened inside a span** ⇒ ⇒ — and the one a real
+// instrumentation writes when an operation breaks is the exception ⇒ ⇒ ⇒.
+//
+// ⇒ ⇒ **The name is the exception's** ⇒ ⇒ — `exception` — because that is
+// the name the semantic conventions give it ⇒ ⇒ ⇒ — and it carries its own
+// moment ⇒ ⇒ ⇒ ⇒.
+type Event struct {
+	TimeUnixNano string     `json:"timeUnixNano"`
+	Name         string     `json:"name"`
+	Attributes   []KeyValue `json:"attributes,omitempty"`
 }
 
 // Status: how a span ended.
 //
 // ⇒ ⇒ **The code is the standard's own** ⇒ ⇒ — unset 0, ok 1, error 2 ⇒ ⇒ ⇒.
+//
+// ⇒ ⇒ **The message says what went wrong** ⇒ ⇒ — and it is the same words
+// the exception event carries ⇒ ⇒ ⇒ — because a reader who has only the
+// status should still know what happened ⇒ ⇒ ⇒ ⇒.
 type Status struct {
 	Code    int    `json:"code,omitempty"`
 	Message string `json:"message,omitempty"`
@@ -391,6 +408,27 @@ type Params struct {
 	MaxBytes    int    `json:"maxBytes"`
 	// The encoding the files were written in.
 	Format string `json:"format"`
+	// **The SDK the telemetry says it comes from** ⇒ ⇒ — the name every
+	// resource carries, and the language and the version each service's own
+	// resource carries ⇒ ⇒ ⇒.
+	SDKName string `json:"sdkName"`
+	// The language of each service's SDK — `go`, `nodejs`, `java`, `rust`.
+	SDKLanguages map[string]string `json:"sdkLanguages,omitempty"`
+	// The version of each service's SDK.
+	SDKVersions map[string]string `json:"sdkVersions,omitempty"`
+	// **How late a record is seen** ⇒ ⇒ — the collector is not the service,
+	// so it looks at the record a moment after the service wrote it ⇒ ⇒ ⇒.
+	ObservedLagMinNanos int64 `json:"observedLagMinNanos"`
+	ObservedLagMaxNanos int64 `json:"observedLagMaxNanos"`
+	// **How many traces of a thousand are not sampled** ⇒ ⇒ — the ones the
+	// head sampler dropped on the way out ⇒ ⇒ ⇒.
+	UnsampledPerMille int `json:"unsampledPerMille"`
+	// **The quantiles the summary carries** ⇒ ⇒ — the ones a dashboard asks
+	// for ⇒ ⇒ ⇒.
+	SummaryQuantiles []float64 `json:"summaryQuantiles,omitempty"`
+	// **The scale of the exponential histogram** ⇒ ⇒ — the fineness of its
+	// buckets ⇒ ⇒ ⇒.
+	ExponentialScale int `json:"exponentialScale"`
 }
 
 // Burst: the error burst — the window, and the service it happened in.
@@ -438,6 +476,17 @@ type Totals struct {
 	LogsWithSpan int `json:"logsWithSpan"`
 	// How many records hang on nothing — the background ones.
 	LogsWithoutSpan int `json:"logsWithoutSpan"`
+	// **How many spans carry an exception event** ⇒ ⇒ — the ones that broke
+	// ⇒ ⇒ ⇒.
+	SpansWithEvent int `json:"spansWithEvent"`
+	// **How many records carry an observed timestamp** ⇒ ⇒ — every one of
+	// them, because a collector sees a record a moment after it was written
+	// ⇒ ⇒ ⇒.
+	RecordsWithObservedTime int `json:"recordsWithObservedTime"`
+	// **How many traces are sampled** ⇒ ⇒ — and how many are not, the ones
+	// the sampler dropped ⇒ ⇒ ⇒.
+	SampledTraces   int `json:"sampledTraces"`
+	UnsampledTraces int `json:"unsampledTraces"`
 }
 
 // Traces: what the traces of the dataset look like.

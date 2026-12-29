@@ -23,6 +23,14 @@ var latencyBounds = []float64{5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000}
 // ⇒ ⇒ ⇒.
 const exponentialScale = 3
 
+// The quantiles the summary carries — **the ones a dashboard asks for** ⇒ ⇒
+// — the middle, the one before the tail, the tail and the far tail ⇒ ⇒ ⇒.
+//
+// ⇒ ⇒ **They are the real quantiles of the interval** ⇒ ⇒ — the values of
+// that minute, sorted, and read at their own places ⇒ ⇒ ⇒ — and not numbers
+// that look like quantiles ⇒ ⇒ ⇒ ⇒.
+var summaryQuantiles = []float64{0.5, 0.9, 0.95, 0.99}
+
 // makeMetrics: **the metrics of the dataset** — one group per service.
 //
 // ⇒ ⇒ **Every metric comes from the requests** ⇒ ⇒ — the histogram is the
@@ -236,6 +244,7 @@ func exponentialPoint(values []float64, route string, at int64) ExponentialPoint
 	}
 	offset := int32(lowest)
 	scale := int32(exponentialScale)
+	negativeOffset := int32(0)
 	point := ExponentialPoint{
 		TimeUnixNano: strconv.FormatInt(at, 10),
 		Count:        &count,
@@ -247,6 +256,13 @@ func exponentialPoint(values []float64, route string, at int64) ExponentialPoint
 		Positive: &Buckets{
 			Offset:       &offset,
 			BucketCounts: counts,
+		},
+		// ⇒ ⇒ **The other side of the histogram is written too** ⇒ ⇒ — it is
+		// empty, because a duration is never negative ⇒ ⇒ ⇒ — and a reader
+		// sees both sides and not one ⇒ ⇒ ⇒ ⇒.
+		Negative: &Buckets{
+			Offset:       &negativeOffset,
+			BucketCounts: []uint64{},
 		},
 	}
 	if route != "" {
@@ -364,14 +380,10 @@ func requestDurationMetric(values [][]float64, routes []map[string]int, start in
 			sum += value
 		}
 		point := SummaryPoint{
-			TimeUnixNano: strconv.FormatInt(start+int64(index+1)*collectionInterval, 10),
-			Count:        &count,
-			Sum:          &sum,
-			QuantileValues: []QuantileValue{
-				{Quantile: floatPointer(0.5), Value: floatPointer(quantile(sorted, 0.5))},
-				{Quantile: floatPointer(0.95), Value: floatPointer(quantile(sorted, 0.95))},
-				{Quantile: floatPointer(0.99), Value: floatPointer(quantile(sorted, 0.99))},
-			},
+			TimeUnixNano:   strconv.FormatInt(start+int64(index+1)*collectionInterval, 10),
+			Count:          &count,
+			Sum:            &sum,
+			QuantileValues: quantilesOf(sorted),
 		}
 		if route := dominantRoute(routes[index]); route != "" {
 			point.Attributes = []KeyValue{Text("http.route", route)}
@@ -384,6 +396,23 @@ func requestDurationMetric(values [][]float64, routes []map[string]int, start in
 		Unit:        "ms",
 		Summary:     &Summary{DataPoints: data},
 	}
+}
+
+// quantilesOf: **the quantiles of an interval's values** — read at the
+// places the summary says.
+//
+// ⇒ ⇒ **They are the values themselves** ⇒ ⇒ — the sorted list, and the
+// value at each place in it ⇒ ⇒ ⇒ — so a reader can check them against the
+// histogram of the same minute ⇒ ⇒ ⇒ ⇒.
+func quantilesOf(sorted []float64) []QuantileValue {
+	out := make([]QuantileValue, 0, len(summaryQuantiles))
+	for _, fraction := range summaryQuantiles {
+		out = append(out, QuantileValue{
+			Quantile: floatPointer(fraction),
+			Value:    floatPointer(quantile(sorted, fraction)),
+		})
+	}
+	return out
 }
 
 // quantile: **the value at a quantile** of a sorted list.

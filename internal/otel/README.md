@@ -116,6 +116,11 @@ failure is `ERROR` (or `FATAL`) with a 500 where it broke ⇒ ⇒ ⇒.
 too, because a dependency that is down shows up in every service above it ⇒
 ⇒ ⇒ ⇒.
 
+⇒ ⇒ **The status code and the severity agree** ⇒ ⇒ — an error is five
+hundred or more, a warning is four hundred or more, and an ordinary answer
+is below four hundred ⇒ ⇒ ⇒ — so a reader can trust the number without
+reading the word beside it ⇒ ⇒ ⇒ ⇒.
+
 ### The spans of a trace
 
 **A span is not a log record** ⇒ ⇒ — the span is the operation, and a record
@@ -161,6 +166,64 @@ span carries the one record the service wrote, and the caller's side and the
 work inside the service carry none ⇒ ⇒ ⇒ — the model is the same one the
 data model uses, where an event happens during an operation ⇒ ⇒ ⇒ ⇒.
 
+⇒ ⇒ **A span that broke carries the exception** ⇒ ⇒ — an **event**, with its
+own moment, named `exception`, and carrying `exception.type`,
+`exception.message` and `exception.stacktrace` ⇒ ⇒ ⇒ — and only a span that
+broke carries one ⇒ ⇒ ⇒ — because a span that did what it was asked to has
+nothing to report ⇒ ⇒ ⇒ ⇒.
+
+⇒ ⇒ **The status says what went wrong** ⇒ ⇒ — the message of a span in
+error is the same sentence as the exception's message ⇒ ⇒ ⇒ — because the
+two are about the same failure, and a reader who has only the status should
+still know what happened ⇒ ⇒ ⇒ ⇒.
+
+⇒ ⇒ **The caller says it in its own words** ⇒ ⇒ — the caller did not break,
+the call it made did not come back well ⇒ ⇒ ⇒ — so the caller's span says
+"the call to the payment gateway did not go through" where the callee's
+span says why it broke ⇒ ⇒ ⇒ ⇒.
+
+### The facts of the wire
+
+⇒ ⇒ **Every resource says which SDK wrote it** ⇒ ⇒ — `telemetry.sdk.name`,
+`telemetry.sdk.language` and `telemetry.sdk.version` ⇒ ⇒ ⇒ — and the
+language is the service's own, because a Go service's telemetry was made by
+the Go SDK ⇒ ⇒ ⇒ — and it is the same on every resource of the same
+service, because one service runs one SDK ⇒ ⇒ ⇒ ⇒.
+
+⇒ ⇒ **A record is seen a moment after it is written** ⇒ ⇒ — the
+`observedTimeUnixNano` is a few milliseconds later than the
+`timeUnixUnixNano` ⇒ ⇒ ⇒ — and the lag is never the same twice, because the
+collector's own work is not the same twice ⇒ ⇒ ⇒ ⇒.
+
+⇒ ⇒ **A pod's resource carries the whole Kubernetes set** ⇒ ⇒ — the
+namespace, the pod, the pod's uid, the node, the container and the
+deployment ⇒ ⇒ ⇒ — and the uid and the node belong to that pod alone, and
+do not change while it lives ⇒ ⇒ ⇒ ⇒.
+
+⇒ ⇒ **The records carry the facts of the request** ⇒ ⇒ — `http.method`,
+`http.route`, `http.status_code`, `url.path`, `url.query` (when there is
+one), `client.address`, `user_agent.original` and
+`network.protocol.version` ⇒ ⇒ ⇒.
+
+⇒ ⇒ **The route is the template and the path is the truth** ⇒ ⇒ — the route
+says what the request was for, and the path says what was asked for, with
+the placeholders filled in ⇒ ⇒ ⇒ — and the two go together with the method
+the service answers that route on ⇒ ⇒ ⇒ ⇒.
+
+⇒ ⇒ **The customer is the client at the edge only** ⇒ ⇒ — the storefront is
+talked to by a browser, and everything below it is talked to by the service
+above ⇒ ⇒ ⇒ — so the address and the agent change as the request goes down
+⇒ ⇒ ⇒ ⇒.
+
+⇒ ⇒ **The flags are the trace's own** ⇒ ⇒ — the W3C trace flags, and bit 0
+says the trace was sampled ⇒ ⇒ ⇒ — and every span of a trace carries the
+same flags, and so does every record of it ⇒ ⇒ ⇒ ⇒.
+
+⇒ ⇒ **A few traces are not sampled** ⇒ ⇒ — the head sampler drops the ones
+it does not want, and the ones it drops are still written, with the sampled
+bit clear ⇒ ⇒ ⇒ — so a reader that checks the flags finds both kinds ⇒ ⇒ ⇒
+⇒.
+
 ### The bones and the skin
 
 `state`, `state_from`, `state_to` and `comment` are a lifecycle read across
@@ -184,6 +247,15 @@ handled in that minute ⇒ ⇒ ⇒.
 | `process.cpu.time` | sum | the CPU time, monotonic and cumulative, its rate following the load |
 | `process.memory.usage` | gauge | a load-following baseline and the slow saw-tooth of the collector's cycle |
 | `http.server.request.duration` | summary | the quantiles a dashboard asks for |
+
+⇒ ⇒ **The summary carries four quantiles** ⇒ ⇒ — p50, p90, p95 and p99 ⇒
+⇒ ⇒ — and they are the real quantiles of that minute's values, read at
+their own places, and not numbers that look like quantiles ⇒ ⇒ ⇒ ⇒.
+
+⇒ ⇒ **The exponential histogram adds up** ⇒ ⇒ — the count is the buckets
+and the zero count together, and a point with values has buckets ⇒ ⇒ ⇒ —
+and the scale is three, which is the fineness of the buckets the generator
+implies ⇒ ⇒ ⇒ ⇒.
 
 ### The day and the fleet
 
@@ -229,6 +301,12 @@ from it instead of counting the records itself.
 ⇒ ⇒ **The manifest says how the spans sit** ⇒ ⇒ — how many there are, how
 many carry a record and how many do not, and how the traces are shaped: the
 hops of a trace, the spans of a trace, and the kinds of the spans ⇒ ⇒ ⇒ ⇒.
+
+⇒ ⇒ **The manifest says what is new** ⇒ ⇒ — how many spans carry the
+exception, how many records carry an observed moment, how many traces were
+sampled and how many were dropped, and the parameters behind them: the SDK
+and its language and its version, the range of the lag, the rate of the
+sampler, the quantiles and the scale ⇒ ⇒ ⇒ ⇒.
 
 ## The size of a file
 
@@ -276,13 +354,14 @@ read on the way in ⇒ ⇒ ⇒ ⇒.
 
 | signal | JSON | protobuf | the protobuf is |
 | --- | --- | --- | --- |
-| the logs | 87 095 230 B | 40 578 924 B | 46.6 % of it |
-| the metrics | 13 426 352 B | 6 638 769 B | 49.5 % of it |
-| the spans | 151 978 855 B | 64 571 049 B | 42.5 % of it |
-| **all of it** | **252 500 437 B** | **111 788 742 B** | **44.3 % of it** |
+| the logs | 115 244 169 B | 57 177 505 B | 49.6 % of it |
+| the metrics | 14 191 949 B | 6 875 645 B | 48.5 % of it |
+| the spans | 184 982 449 B | 84 605 192 B | 45.7 % of it |
+| **all of it** | **314 418 567 B** | **148 658 342 B** | **47.3 % of it** |
 
-⇒ ⇒ **The spans win the most** ⇒ ⇒ — they are the signal with the most text
-in it, and the text is what the protobuf packs away ⇒ ⇒ ⇒.
+⇒ ⇒ **The logs win the most** ⇒ ⇒ — a record carries the facts of its own
+request now, and the JSON writes the same keys out again and again, while
+the protobuf writes each key once ⇒ ⇒ ⇒.
 
 ⇒ ⇒ **The manifest carries the numbers** ⇒ ⇒ — `bytes.json` and
 `bytes.protobuf`, per signal and in total ⇒ ⇒ ⇒ — so a test reads the
@@ -318,6 +397,12 @@ bytes, so a `.pb` file is much smaller than the limit it was cut for ⇒ ⇒ ⇒
 - **The traces receiver** — the spans go to `POST /v1/traces` as an OTLP
   traces request: hex ids, decimal moments, the kinds and the statuses, and a
   parent that is a span of the same trace.
+- **The facts of a real collector** — the SDK's own attributes on every
+  resource, the observed moment on every record, the exception event on
+  every span that broke, the status message that says what went wrong, the
+  trace flags on every span of a trace, the four quantiles of the summary,
+  the Kubernetes set on every pod, and the request's own facts on every
+  record.
 
 ## The determinism
 

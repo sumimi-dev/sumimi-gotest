@@ -139,6 +139,14 @@ func TestTheProtobufDecodesBack(t *testing.T) {
 					if got.GetTimeUnixNano() != uint64Of(record.TimeUnixNano) {
 						t.Errorf("the record %d is at %d, the dataset says %s", recordIndex, got.GetTimeUnixNano(), record.TimeUnixNano)
 					}
+					if got.GetObservedTimeUnixNano() != uint64Of(record.ObservedTimeUnixNano) {
+						t.Errorf("the record %d was seen at %d, the dataset says %s",
+							recordIndex, got.GetObservedTimeUnixNano(), record.ObservedTimeUnixNano)
+					}
+					if got.GetFlags() != record.Flags {
+						t.Errorf("the record %d has the flags %d, the dataset says %d",
+							recordIndex, got.GetFlags(), record.Flags)
+					}
 					if hex.EncodeToString(got.GetTraceId()) != hexOfBase64(record.TraceID) {
 						t.Errorf("the record %d has the trace id %x, the dataset says %s", recordIndex, got.GetTraceId(), record.TraceID)
 					}
@@ -196,6 +204,36 @@ func TestTheProtobufDecodesBack(t *testing.T) {
 					}
 					if int(got.GetStatus().GetCode()) != span.Status.Code {
 						t.Errorf("the span %d has the status %d, the dataset says %d", spanIndex, got.GetStatus().GetCode(), span.Status.Code)
+					}
+					if got.GetStatus().GetMessage() != span.Status.Message {
+						t.Errorf("the span %d has the message %q, the dataset says %q",
+							spanIndex, got.GetStatus().GetMessage(), span.Status.Message)
+					}
+					// ⇒ ⇒ **The events are the same events** ⇒ ⇒ — the
+					// exception and its moment ⇒ ⇒ ⇒.
+					if len(got.GetEvents()) != len(span.Events) {
+						t.Errorf("the span %d has %d events, the dataset says %d",
+							spanIndex, len(got.GetEvents()), len(span.Events))
+						continue
+					}
+					for eventIndex, event := range span.Events {
+						other := got.GetEvents()[eventIndex]
+						if other.GetName() != event.Name {
+							t.Errorf("the event %d of the span %d is named %q, the dataset says %q",
+								eventIndex, spanIndex, other.GetName(), event.Name)
+						}
+						if other.GetTimeUnixNano() != uint64Of(event.TimeUnixNano) {
+							t.Errorf("the event %d of the span %d is at %d, the dataset says %s",
+								eventIndex, spanIndex, other.GetTimeUnixNano(), event.TimeUnixNano)
+						}
+						if len(other.GetAttributes()) != len(event.Attributes) {
+							t.Errorf("the event %d of the span %d has %d attributes, the dataset says %d",
+								eventIndex, spanIndex, len(other.GetAttributes()), len(event.Attributes))
+						}
+					}
+					if got.GetFlags() != span.Flags {
+						t.Errorf("the span %d has the flags %d, the dataset says %d",
+							spanIndex, got.GetFlags(), span.Flags)
 					}
 				}
 			}

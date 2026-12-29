@@ -39,11 +39,17 @@ type generation struct {
 type pod struct {
 	// The name of the pod — `k8s.pod.name`.
 	name string
+	// The uid of the pod — `k8s.pod.uid`.
+	//
+	// ⇒ ⇒ **The uid is the pod's own** ⇒ ⇒ — it is a different one for every
+	// pod that ever ran, and it never changes while the pod lives ⇒ ⇒ ⇒ —
+	// because it is what tells two pods apart when the names do not ⇒ ⇒ ⇒ ⇒.
+	uid string
 	// The instance — `service.instance.id`.
 	instance string
 	// The container it runs in — `container.id`.
 	container string
-	// The node it runs on — `host.*`.
+	// The node it runs on — `host.*` and `k8s.node.name`.
 	host hostTemplate
 	// The process it runs — `process.pid`.
 	pid int
@@ -97,11 +103,22 @@ func newPod(service serviceTemplate, at int64, replica int) pod {
 	host := service.hosts[int(hashOf(seed, "host")%uint64(len(service.hosts)))]
 	return pod{
 		name:      name,
+		uid:       uuidOf(seed),
 		instance:  fmt.Sprintf("%s-%s", service.name, suffix[:8]),
 		container: hexOfNumber(hashOf(seed, "container"))[:16],
 		host:      host,
 		pid:       1000 + int(hashOf(seed, "pid")%60000),
 	}
+}
+
+// uuidOf: **a uid in the shape a Kubernetes uid has** ⇒ ⇒ — eight, four, four,
+// four and twelve hexadecimal characters ⇒ ⇒ ⇒.
+//
+// ⇒ ⇒ **The seed decides it** ⇒ ⇒ — so a pod keeps its uid for its whole
+// life, and two pods never share one ⇒ ⇒ ⇒ ⇒.
+func uuidOf(seed string) string {
+	raw := hexOfNumber(hashOf(seed, "uid")) + hexOfNumber(hashOf(seed, "uid", "more"))
+	return raw[0:8] + "-" + raw[8:12] + "-" + raw[12:16] + "-" + raw[16:20] + "-" + raw[20:32]
 }
 
 // podFor: **the pod that answers a service at a moment**.

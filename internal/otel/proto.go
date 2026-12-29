@@ -135,7 +135,23 @@ func protoSpan(span Span) *datatracev1.Span {
 			Code:    datatracev1.Status_StatusCode(span.Status.Code),
 		}
 	}
+	for _, event := range span.Events {
+		out.Events = append(out.Events, protoEvent(event))
+	}
 	return out
+}
+
+// protoEvent: **one event of a span, in the protobuf's shape**.
+//
+// ⇒ ⇒ **The moment is a number here** ⇒ ⇒ — the JSON encoding writes it as
+// decimal text and the protobuf as a `fixed64` ⇒ ⇒ ⇒ — so the text is read
+// on the way in ⇒ ⇒ ⇒ ⇒.
+func protoEvent(event Event) *datatracev1.Span_Event {
+	return &datatracev1.Span_Event{
+		TimeUnixNano: uint64Of(event.TimeUnixNano),
+		Name:         event.Name,
+		Attributes:   protoAttributes(event.Attributes),
+	}
 }
 
 // protoMetrics: **the metrics of one batch, in the official protobuf

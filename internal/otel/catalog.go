@@ -64,6 +64,13 @@ type serviceTemplate struct {
 	upstream []string
 	// The causes — the words a failure has.
 	causes []string
+	// **The exceptions** ⇒ ⇒ — the kind of exception each cause is ⇒ ⇒ ⇒ —
+	// because a real instrumentation reports the type of the thing that
+	// broke, and not only the words about it ⇒ ⇒ ⇒ ⇒.
+	exceptions []string
+	// **The timeouts** ⇒ ⇒ — what it says when the call did not come back
+	// in time ⇒ ⇒ ⇒.
+	timeouts []string
 	// The background — what the service says when no request is around.
 	background []string
 	// The state this service's hop reaches — the bone of the record.
@@ -177,6 +184,42 @@ const (
 	keyCheckout = "checkout"
 )
 
+// The SDKs — **the OpenTelemetry SDK each service's telemetry comes from** ⇒ ⇒
+//
+// ⇒ ⇒ **The language is the service's own** ⇒ ⇒ — a Go service's telemetry
+// was made by the Go SDK, a Java service's by the Java one ⇒ ⇒ ⇒ — because a
+// resource says who wrote it, and the writer is the SDK ⇒ ⇒ ⇒ ⇒.
+//
+// ⇒ ⇒ **The version is the SDK's own** ⇒ ⇒ — and it is the same for every
+// resource of the same service ⇒ ⇒ ⇒ — because one service runs one SDK ⇒
+// ⇒ ⇒ ⇒.
+var sdkVersions = map[string]string{
+	"go":     "1.34.0",
+	"nodejs": "2.0.0",
+	"java":   "1.44.1",
+	"rust":   "0.27.0",
+}
+
+// The name every SDK calls itself — the standard's own word ⇒ ⇒.
+const sdkName = "opentelemetry"
+
+// sdkOf: **the SDK a service's telemetry comes from** — the language and the
+// version.
+//
+// ⇒ ⇒ **The language is the process' own runtime** ⇒ ⇒ — the service runs on
+// one language, and the SDK that instruments it is that language's ⇒ ⇒ ⇒.
+func sdkOf(service serviceTemplate) (string, string) {
+	language := service.process.runtime
+	if language == "" {
+		language = "go"
+	}
+	version, there := sdkVersions[language]
+	if !there {
+		version = "1.0.0"
+	}
+	return language, version
+}
+
 // The catalog itself.
 //
 // **Eight services** ⇒ ⇒ — the generator takes the first `--services` of
@@ -240,6 +283,14 @@ var catalog = []serviceTemplate{
 			"the template engine gave up",
 			"the asset was missing",
 			"the session had expired",
+		},
+		exceptions: []string{
+			"TemplateError",
+			"AssetNotFoundError",
+			"SessionExpiredError",
+		},
+		timeouts: []string{
+			"the page for {{user}} did not come back in time",
 		},
 		background: []string{
 			"the health check passed in {{ms}}ms",
@@ -305,6 +356,14 @@ var catalog = []serviceTemplate{
 			"the upstream was not reachable",
 			"the certificate had expired",
 		},
+		exceptions: []string{
+			"ConnectionResetError",
+			"UpstreamUnreachableError",
+			"CertificateExpiredError",
+		},
+		timeouts: []string{
+			"the upstream of {{method}} {{route}} did not answer in time",
+		},
 		background: []string{
 			"the health check passed in {{ms}}ms",
 			"the route table was reloaded",
@@ -312,7 +371,10 @@ var catalog = []serviceTemplate{
 		},
 		ends: []behavior{
 			{p: 30, body: "rejecting {{method}} {{route}} for {{user}}: the rate limit is full", status: 429, severity: "WARN", state: "throttled", comment: "the rate limit said no"},
-			{p: 70, body: "no route for {{method}} {{route}}", status: 404, severity: "INFO", state: "not_found", comment: "the route was not there"},
+			// ⇒ ⇒ **A request that found no route is a warning** ⇒ ⇒ — the
+			// status says 404, and a status below 400 belongs to an ordinary
+			// answer ⇒ ⇒ ⇒.
+			{p: 70, body: "no route for {{method}} {{route}}", status: 404, severity: "WARN", state: "not_found", comment: "the route was not there"},
 		},
 		calls: []call{
 			{to: "search-service", p: 750, key: keyBrowse, toKey: keyBrowse},
@@ -369,6 +431,14 @@ var catalog = []serviceTemplate{
 			"the database refused the write",
 			"the basket was empty",
 			"the customer was not allowed to buy that",
+		},
+		exceptions: []string{
+			"DatabaseWriteError",
+			"EmptyBasketError",
+			"NotAllowedError",
+		},
+		timeouts: []string{
+			"order {{order}} did not go through in time",
 		},
 		background: []string{
 			"the basket cleanup ran",
@@ -435,6 +505,14 @@ var catalog = []serviceTemplate{
 			"the query was too wide",
 			"the suggestion cache was empty",
 		},
+		exceptions: []string{
+			"ShardNotReadyError",
+			"QueryTooWideError",
+			"SuggestionCacheEmptyError",
+		},
+		timeouts: []string{
+			"the query of {{user}} did not come back in time",
+		},
 		background: []string{
 			"the index segment was merged",
 			"the suggestion cache was warmed",
@@ -491,6 +569,14 @@ var catalog = []serviceTemplate{
 			"the card was declined",
 			"the issuer needed a second try",
 		},
+		exceptions: []string{
+			"AcquirerUnavailableError",
+			"CardDeclinedError",
+			"IssuerRetryError",
+		},
+		timeouts: []string{
+			"the acquirer did not answer for order {{order}} in time",
+		},
 		background: []string{
 			"the key store was refreshed",
 			"the settlement report was written",
@@ -546,6 +632,14 @@ var catalog = []serviceTemplate{
 			"the ledger was full",
 			"the row was written twice",
 		},
+		exceptions: []string{
+			"QueueLockError",
+			"LedgerFullError",
+			"DuplicateRowError",
+		},
+		timeouts: []string{
+			"order {{order}} was not written in time",
+		},
 		background: []string{
 			"the queue was drained",
 			"the dead letters were replayed",
@@ -600,6 +694,14 @@ var catalog = []serviceTemplate{
 			"the count was off by three",
 			"the warehouse feed was stale",
 		},
+		exceptions: []string{
+			"StockLedgerError",
+			"CountMismatchError",
+			"StaleFeedError",
+		},
+		timeouts: []string{
+			"the stock of order {{order}} was not reserved in time",
+		},
 		background: []string{
 			"the stock counts were reconciled",
 			"the warehouse feed was read",
@@ -653,6 +755,14 @@ var catalog = []serviceTemplate{
 			"the provider's rate limit was reached",
 			"the address was wrong",
 			"the template was missing",
+		},
+		exceptions: []string{
+			"ProviderRateLimitError",
+			"BadAddressError",
+			"TemplateMissingError",
+		},
+		timeouts: []string{
+			"the message to {{user}} did not go out in time",
 		},
 		background: []string{
 			"the bounce list was swept",

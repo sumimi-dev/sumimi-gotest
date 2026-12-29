@@ -562,6 +562,11 @@ func metricPointCount(metric Metric) int {
 // `host.name`, `container.id`, `cloud.provider`, `process.pid` ⇒ ⇒ ⇒ — and
 // the values are the pod's own ⇒ ⇒ ⇒ — because a resource is the thing
 // the telemetry is about, and a pod is a thing ⇒ ⇒ ⇒ ⇒.
+//
+// ⇒ ⇒ **Every resource says which SDK wrote it** ⇒ ⇒ — the name, the
+// language and the version ⇒ ⇒ ⇒ — because that is what an OpenTelemetry
+// SDK puts on every resource it writes, and a resource without it is not
+// what a collector sent ⇒ ⇒ ⇒ ⇒.
 func resourceOf(service serviceTemplate, pod pod) *Resource {
 	instance := service.instance
 	host := service.hosts[0]
@@ -573,7 +578,14 @@ func resourceOf(service serviceTemplate, pod pod) *Resource {
 		container.id = pod.container
 		pid = int64(pod.pid)
 	}
+	language, version := sdkOf(service)
 	attributes := []KeyValue{
+		// ⇒ ⇒ **The SDK's own attributes** ⇒ ⇒ — the same on every resource
+		// of the same service, because one service runs one SDK ⇒ ⇒ ⇒.
+		Text("telemetry.sdk.name", sdkName),
+		Text("telemetry.sdk.language", language),
+		Text("telemetry.sdk.version", version),
+
 		Text("service.name", service.name),
 		Text("service.namespace", service.namespace),
 		Text("service.version", service.version),
@@ -603,11 +615,23 @@ func resourceOf(service serviceTemplate, pod pod) *Resource {
 		Text("process.command_line", service.process.commandLine),
 		Text("process.runtime.name", service.process.runtime),
 		Text("process.runtime.version", service.process.runtimeVersion),
+
+		// ⇒ ⇒ **The Kubernetes names** ⇒ ⇒ — the namespace, the deployment
+		// and the container are the same for every pod of the service ⇒ ⇒ ⇒.
+		Text("k8s.namespace.name", service.namespace),
+		Text("k8s.deployment.name", service.name),
+		Text("k8s.container.name", container.name),
 	}
 	if pod.name != "" {
-		// ⇒ ⇒ **The pod's name** ⇒ ⇒ — it changes when the deployment rolls
-		// ⇒ ⇒ ⇒ — so a reader can see the fleet churn ⇒ ⇒ ⇒ ⇒.
-		attributes = append(attributes, Text("k8s.pod.name", pod.name))
+		// ⇒ ⇒ **The pod's own names** ⇒ ⇒ — the name changes when the
+		// deployment rolls, the uid belongs to this pod alone, and the node
+		// is the one it landed on ⇒ ⇒ ⇒ — so a reader can see the fleet
+		// churn ⇒ ⇒ ⇒ ⇒.
+		attributes = append(attributes,
+			Text("k8s.pod.name", pod.name),
+			Text("k8s.pod.uid", pod.uid),
+			Text("k8s.node.name", pod.host.name),
+		)
 	}
 	return &Resource{Attributes: attributes, SchemaURL: "https://opentelemetry.io/schemas/1.26.0"}
 }
@@ -624,7 +648,7 @@ func scopeOf(service string) *Scope {
 // manifestOf: what the dataset says about itself.
 func manifestOf(dataset *Dataset, config Config, services []serviceTemplate, requests []request, groups []logGroup, burst Burst) Manifest {
 	manifest := Manifest{
-		Version: 4,
+		Version: 5,
 		Params: Params{
 			Seed:        config.Seed,
 			Services:    config.Services,
@@ -634,9 +658,23 @@ func manifestOf(dataset *Dataset, config Config, services []serviceTemplate, req
 			Batch:       config.Batch,
 			MaxBytes:    config.MaxBytes,
 			Format:      config.Format,
+
+			SDKName:             sdkName,
+			SDKLanguages:        map[string]string{},
+			SDKVersions:         map[string]string{},
+			ObservedLagMinNanos: observedLagMin,
+			ObservedLagMaxNanos: observedLagMax,
+			UnsampledPerMille:   unsampledPerMille,
+			SummaryQuantiles:    summaryQuantiles,
+			ExponentialScale:    exponentialScale,
 		},
 		Burst: burst,
 		Graph: graphOf(services),
+	}
+	for _, service := range services {
+		language, version := sdkOf(service)
+		manifest.Params.SDKLanguages[service.name] = language
+		manifest.Params.SDKVersions[service.name] = version
 	}
 
 	traced := 0
@@ -698,6 +736,41 @@ func manifestOf(dataset *Dataset, config Config, services []serviceTemplate, req
 	manifest.Totals.SpansWithoutLog = total - traced
 	manifest.Totals.LogsWithSpan = traced
 	manifest.Totals.LogsWithoutSpan = untraced
+
+	// ⇒ ⇒ **The new facts are counted from the files themselves** ⇒ ⇒ — the
+	// spans that carry an event, the records that carry an observed moment,
+	// and the traces the sampler kept and the traces it dropped ⇒ ⇒ ⇒ — so
+	// the manifest says what is in the dataset and not what was meant to be
+	// in it ⇒ ⇒ ⇒ ⇒.
+	for _, batch := range dataset.Spans {
+		for _, group := range batch.ResourceSpans {
+			for _, scope := range group.ScopeSpans {
+				for _, span := range scope.Spans {
+					if len(span.Events) > 0 {
+						manifest.Totals.SpansWithEvent++
+					}
+				}
+			}
+		}
+	}
+	for _, batch := range dataset.Logs {
+		for _, group := range batch.ResourceLogs {
+			for _, scope := range group.ScopeLogs {
+				for _, record := range scope.LogRecords {
+					if record.ObservedTimeUnixNano != "" {
+						manifest.Totals.RecordsWithObservedTime++
+					}
+				}
+			}
+		}
+	}
+	for _, request := range requests {
+		if request.flags&sampledFlag != 0 {
+			manifest.Totals.SampledTraces++
+			continue
+		}
+		manifest.Totals.UnsampledTraces++
+	}
 
 	for index, batch := range dataset.Logs {
 		count := 0

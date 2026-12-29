@@ -2,6 +2,7 @@ package otel
 
 import (
 	"encoding/hex"
+	"fmt"
 	"math/rand"
 	"sort"
 	"strconv"
@@ -76,6 +77,12 @@ type spanRecord struct {
 	status int
 	// What it says about the ending.
 	message string
+	// **The trace's flags** ⇒ ⇒ — the W3C ones, and every span of a trace
+	// carries the same ⇒ ⇒ ⇒.
+	flags uint32
+	// **The events that happened inside it** ⇒ ⇒ — and the one a failed
+	// operation carries is the exception ⇒ ⇒ ⇒.
+	events []Event
 	// What it knows.
 	attributes []KeyValue
 }
@@ -126,6 +133,7 @@ func buildRequestSpans(rng *rand.Rand, out *request, services []serviceTemplate)
 
 		// **The span of the callee** ⇒ ⇒ — it hangs under the caller's side
 		// of the call ⇒ ⇒ ⇒.
+		end := hop.at + hop.total + service.clockSkew
 		out.spans = append(out.spans, spanRecord{
 			service:    service.name,
 			trace:      out.traceHex,
@@ -134,10 +142,12 @@ func buildRequestSpans(rng *rand.Rand, out *request, services []serviceTemplate)
 			name:       name,
 			kind:       kind,
 			start:      hop.at + service.clockSkew,
-			end:        hop.at + hop.total + service.clockSkew,
+			end:        end,
 			status:     code,
 			message:    message,
-			attributes: calleeSpanAttributes(hop, out, service),
+			flags:      out.flags,
+			events:     eventsOf(hop, service, end, message),
+			attributes: calleeSpanAttributes(hop, out, service, services),
 		})
 
 		if caller >= 0 {
@@ -145,6 +155,13 @@ func buildRequestSpans(rng *rand.Rand, out *request, services []serviceTemplate)
 			// server span, and it covers the call and the answer ⇒ ⇒ ⇒.
 			callerService := serviceByName(services, out.hops[caller].service)
 			lead := int64(hashOf(callerSide, "net") % 2_000_000)
+			callerEnd := hop.at + hop.total + callerService.clockSkew
+			// ⇒ ⇒ **The caller says it in its own words** ⇒ ⇒ — the call it
+			// made, and not the work of the service it called ⇒ ⇒ ⇒.
+			callerMessage := ""
+			if code == statusError {
+				callerMessage = callerFailureOf(hop)
+			}
 			out.spans = append(out.spans, spanRecord{
 				service:    callerService.name,
 				trace:      out.traceHex,
@@ -153,10 +170,12 @@ func buildRequestSpans(rng *rand.Rand, out *request, services []serviceTemplate)
 				name:       callerSpanName(hop, callerService),
 				kind:       callerKind,
 				start:      hop.at - lead + callerService.clockSkew,
-				end:        hop.at + hop.total + callerService.clockSkew,
+				end:        callerEnd,
 				status:     code,
-				message:    message,
-				attributes: callerSpanAttributes(hop, callerService),
+				message:    callerMessage,
+				flags:      out.flags,
+				events:     eventsOf(hop, callerService, callerEnd, callerMessage),
+				attributes: callerSpanAttributes(hop, callerService, out, services),
 			})
 		}
 
@@ -179,6 +198,7 @@ func buildRequestSpans(rng *rand.Rand, out *request, services []serviceTemplate)
 				start:      begin,
 				end:        end,
 				status:     statusOK,
+				flags:      out.flags,
 				attributes: attributes,
 			})
 		}
@@ -225,17 +245,81 @@ var internalWork = []string{
 
 // statusOf: **how a span ended** — the standard's own numbers.
 //
-// ⇒ ⇒ **The service's own severity decides** ⇒ ⇒ — a request that broke is a
-// span in error, and a request that was answered is a span that is ok ⇒ ⇒ ⇒.
+// ⇒ ⇒ **The status the service answered decides** ⇒ ⇒ — an answer of five
+// hundred or more is a failure, and a failure is a span in error ⇒ ⇒ ⇒ —
+// and a request that was answered is a span that is ok ⇒ ⇒ ⇒ ⇒.
+//
+// ⇒ ⇒ **The message says what went wrong** ⇒ ⇒ — in the words the record
+// of the same hop carries, because the two are about the same thing ⇒ ⇒ ⇒.
 func statusOf(hop *hop) (int, string) {
-	if hop.severity == "ERROR" || hop.severity == "FATAL" {
-		message := hop.comment
+	if hop.status >= 500 {
+		message := hop.failure
 		if message == "" {
 			message = "the request did not go through"
 		}
 		return statusError, message
 	}
 	return statusOK, ""
+}
+
+// callerFailureOf: **what the caller says about the call that failed** ⇒ ⇒
+//
+// ⇒ ⇒ **The caller talks about the call, not about the callee's own work**
+// ⇒ ⇒ — the caller did not break, the call it made did not come back well
+// ⇒ ⇒ ⇒ — and the words are its own ⇒ ⇒ ⇒ ⇒.
+func callerFailureOf(hop *hop) string {
+	if hop.service == queueWorker {
+		return "the work for the queue could not be published"
+	}
+	switch {
+	case hop.status == 504:
+		return "the call to " + hop.service + " did not answer in time"
+	case hop.origin:
+		return "the call to " + hop.service + " did not go through"
+	default:
+		return "the call to " + hop.service + " came back with an error"
+	}
+}
+
+// eventsOf: **the events a span carries** ⇒ ⇒ — and a span that did not fail
+// carries none, because nothing happened inside it worth writing down ⇒ ⇒ ⇒.
+//
+// ⇒ ⇒ **The one event of a failed span is the exception** ⇒ ⇒ — the name
+// the semantic conventions give it, its own moment, and the type, the
+// message and the stack trace of the thing that broke ⇒ ⇒ ⇒ ⇒.
+func eventsOf(hop *hop, service serviceTemplate, at int64, message string) []Event {
+	if hop.status < 500 {
+		return nil
+	}
+	kind := hop.exception
+	if kind == "" {
+		kind = "InternalError"
+	}
+	if message == "" {
+		message = "the request did not go through"
+	}
+	return []Event{{
+		TimeUnixNano: strconv.FormatInt(at, 10),
+		Name:         "exception",
+		Attributes: []KeyValue{
+			Text("exception.type", kind),
+			Text("exception.message", message),
+			Text("exception.stacktrace", stacktraceOf(service, kind)),
+		},
+	}}
+}
+
+// stacktraceOf: **the stack a real exception carries** ⇒ ⇒ — the goroutine,
+// the frame, the file and the line ⇒ ⇒ ⇒.
+//
+// ⇒ ⇒ **The service's own binary is in it** ⇒ ⇒ — and the line is the one
+// the exception came from ⇒ ⇒ ⇒ — so the trace points at something real in
+// the service that broke ⇒ ⇒ ⇒ ⇒.
+func stacktraceOf(service serviceTemplate, kind string) string {
+	goroutine := 1 + int(hashOf(service.name, kind, "goroutine")%512)
+	line := 96 + int(hashOf(service.name, kind, "line")%420)
+	return fmt.Sprintf("goroutine %d [running]:\nmain.handle(0xc0001a2b3c)\n\t/usr/local/bin/%s/server.go:%d +0x1f5\nruntime.goexit()",
+		goroutine, service.process.executable, line)
 }
 
 // spanName: **the name of an operation** — the method and the route.
@@ -264,11 +348,13 @@ func callerSpanName(hop *hop, caller serviceTemplate) string {
 
 // calleeSpanAttributes: **what the callee's span knows** ⇒ ⇒ — the request
 // it answered, the state it was in, and the store it works on ⇒ ⇒ ⇒.
-func calleeSpanAttributes(hop *hop, request *request, service serviceTemplate) []KeyValue {
+func calleeSpanAttributes(hop *hop, request *request, service serviceTemplate, services []serviceTemplate) []KeyValue {
+	path := concretePath(hop.route, request)
+	query := queryOf(hop.route, request)
 	attributes := []KeyValue{
 		Text("http.method", hop.route.method),
 		Text("http.route", hop.route.path),
-		Text("http.target", hop.route.path),
+		Text("http.target", requestTargetOf(path, query)),
 		Number("http.status_code", int64(hop.status)),
 		Text("user.id", request.user),
 		Text("server.address", service.name),
@@ -281,6 +367,19 @@ func calleeSpanAttributes(hop *hop, request *request, service serviceTemplate) [
 		Text("state_from", hop.stateFrom),
 		Text("state_to", hop.stateTo),
 		Text("comment", hop.comment),
+	}
+	if hop.service != queueWorker {
+		// ⇒ ⇒ **The wire's own facts** ⇒ ⇒ — the path that was asked for,
+		// the client it came from and the protocol it came in on ⇒ ⇒ ⇒.
+		attributes = append(attributes,
+			Text("url.path", path),
+			Text("client.address", clientAddressOf(hop, request, services)),
+			Text("user_agent.original", userAgentOf(hop, request, services)),
+			Text("network.protocol.version", protocolVersionOf(hop, services)),
+		)
+		if query != "" {
+			attributes = append(attributes, Text("url.query", query))
+		}
 	}
 	if service.database != "" {
 		attributes = append(attributes, Text("db.system", service.database))
@@ -299,7 +398,7 @@ func calleeSpanAttributes(hop *hop, request *request, service serviceTemplate) [
 
 // callerSpanAttributes: **what the caller's span knows** ⇒ ⇒ — who it
 // called, and how it went ⇒ ⇒ ⇒.
-func callerSpanAttributes(hop *hop, caller serviceTemplate) []KeyValue {
+func callerSpanAttributes(hop *hop, caller serviceTemplate, request *request, services []serviceTemplate) []KeyValue {
 	if hop.service == queueWorker {
 		return []KeyValue{
 			Text("messaging.system", caller.database),
@@ -309,16 +408,25 @@ func callerSpanAttributes(hop *hop, caller serviceTemplate) []KeyValue {
 			Text("deployment.environment", caller.environment),
 		}
 	}
-	return []KeyValue{
+	path := concretePath(hop.route, request)
+	query := queryOf(hop.route, request)
+	attributes := []KeyValue{
 		Text("rpc.system", "http"),
 		Text("rpc.service", hop.service),
 		Text("rpc.method", hop.route.method),
 		Text("server.address", hop.service),
 		Text("http.method", hop.route.method),
 		Text("http.route", hop.route.path),
+		Text("http.target", requestTargetOf(path, query)),
 		Number("http.status_code", int64(hop.status)),
+		Text("url.path", path),
+		Text("network.protocol.version", protocolVersionOf(hop, services)),
 		Text("deployment.environment", caller.environment),
 	}
+	if query != "" {
+		attributes = append(attributes, Text("url.query", query))
+	}
+	return attributes
 }
 
 // newSpanID: **eight bytes of id**, in hex — the OTLP JSON's own spelling.
@@ -360,6 +468,7 @@ func buildSpans(requests []request, services []serviceTemplate, fleet *fleet) []
 		if !ok {
 			one = pod{
 				name:      service + "-unknown",
+				uid:       uuidOf(service + "/unknown"),
 				instance:  service + "-unknown",
 				container: "0000000000000000",
 				host:      services[0].hosts[0],
@@ -378,7 +487,10 @@ func buildSpans(requests []request, services []serviceTemplate, fleet *fleet) []
 
 	for _, request := range requests {
 		for _, span := range request.spans {
-			group := groupFor(span.service, request.at, request.traceID)
+			// ⇒ ⇒ **The pod is the one of the span's own moment** ⇒ ⇒ — the
+			// same pod the record of the same hop lands on ⇒ ⇒ ⇒ — so a
+			// reader finds the record and its span under one resource ⇒ ⇒ ⇒ ⇒.
+			group := groupFor(span.service, span.start, request.traceID)
 			group.spans = append(group.spans, span.toWire())
 		}
 	}
@@ -407,8 +519,9 @@ func (s spanRecord) toWire() Span {
 		StartTimeUnixNano: strconv.FormatInt(s.start, 10),
 		EndTimeUnixNano:   strconv.FormatInt(s.end, 10),
 		Attributes:        s.attributes,
+		Events:            s.events,
 		Status:            &Status{Code: s.status, Message: s.message},
-		Flags:             1,
+		Flags:             s.flags,
 	}
 }
 
